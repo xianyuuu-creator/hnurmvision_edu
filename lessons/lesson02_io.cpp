@@ -54,19 +54,63 @@ std::optional<SensorData> IoContext::read() {
   Eigen::AngleAxisd pitch_rotation(pitch, Eigen::Vector3d::UnitX());
   Eigen::AngleAxisd roll_rotation(roll, Eigen::Vector3d::UnitZ());
 
-data.imu_q =
-    Eigen::Quaterniond(
-        yaw_rotation * pitch_rotation * roll_rotation);
-
+  data.imu_q =Eigen::Quaterniond(yaw_rotation * pitch_rotation * roll_rotation);
 
   latest_image.reset();
   return data;
 }
 
 void IoContext::write(const Command& command) {
-  (void)command;
+
+  hnurm_interfaces::msg::VisionSendData msg;
+  msg.header.stamp = node->now();
+  msg.header.frame_id = "gimbal_link";
+
+  bool valid_input = latest_vision.has_value();
+  bool valid_command =std::isfinite(command.yaw) &&std::isfinite(command.pitch);
+  bool auto_aim =valid_input &&latest_vision->work_mode.data == 0;
+  bool should_control =valid_input &&auto_aim && valid_command && command.control;
+
+if (!should_control) {
+  msg.target_state.data = 0;
+}
+else if (command.shoot && config.allow_fire) {
+  msg.target_state.data = 2;
+}
+else {
+  msg.target_state.data = 1;
+} 
+
+ if (should_control) {
+    msg.pitch = -command.pitch * 180.0 / M_PI;
+    const double yaw =std::remainder(command.yaw, 2.0 * M_PI);
+        msg.target_distance = 0.0;
+
+  vision_pub->publish(msg);
+
+}
 }
 
 void IoContext::close() {
+  if (vision_pub && node) {
+    hnurm_interfaces::msg::VisionSendData msg;
+
+    msg.header.stamp = node->now();
+    msg.header.frame_id = "gimbal_link";
+    msg.target_state.data = 0;
+    msg.target_distance = 0.0;
+
+    vision_pub->publish(msg);
+  }
+
+  image_sub.reset();
+  vision_sub.reset();
+  vision_pub.reset();
+  node.reset();
+
+  if (rclcpp::ok()) {
+    rclcpp::shutdown();
+  }
 }
+
 }  // namespace training::io
