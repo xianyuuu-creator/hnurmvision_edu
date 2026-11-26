@@ -10,12 +10,15 @@
 namespace training::io {
 struct IoContext {
   Config config;
+
   rclcpp::Node::SharedPtr node;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub;
   rclcpp::Subscription<hnurm_interfaces::msg::VisionRecvData>::SharedPtr vision_sub;
   rclcpp::Publisher<hnurm_interfaces::msg::VisionSendData>::SharedPtr vision_pub;
+
   std::optional<sensor_msgs::msg::Image> latest_image;
   std::optional<hnurm_interfaces::msg::VisionRecvData> latest_vision;
+
   void open();
   std::optional<SensorData> read();
   void write(const Command& command);

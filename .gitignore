@@ -22,3 +22,13 @@
 
 # Local simulation diagnostics
 /simulation/outputs/
+
+# 演示录像（体积较大，本地保留）
+/docs/recordings/
+
+# 本地演示工具（录屏、真值对比）
+/scripts/record_training.sh
+/scripts/show_ground_truth.py
+
+# 神经网络实验模型（11 MB，本地保留）
+/assets/models/*.onnx

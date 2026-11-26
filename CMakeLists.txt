@@ -18,5 +18,6 @@ add_library(training_lessons lessons/lesson02_io.cpp
  lessons/lesson03_detection.cpp lessons/lesson04_tracking.cpp
  lessons/lesson05_aiming.cpp)
 target_link_libraries(training_lessons PUBLIC training_io)
+target_compile_options(training_lessons PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(training src/main.cpp)
 target_link_libraries(training PRIVATE training_lessons)
