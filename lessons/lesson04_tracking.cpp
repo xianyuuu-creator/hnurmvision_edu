@@ -26,15 +26,17 @@ constexpr double kArmorHeight = 0.060;
 
 constexpr double kMaxDt = 0.5;               // s，超过就认为跟踪断掉
 constexpr double kLostTimeout = 0.2;         // s，无观测超过它彻底重置
-constexpr double kReprojectionLimit = 5.0;   // px，PnP 自检门槛
+constexpr double kReprojectionLimit = 2.5;   // px，坏 PnP 会到 3.5px
 constexpr double kMaxTargetRange = 15.0;     // m，明显跑飞的结果直接丢弃
-constexpr double kAssociationGate = 0.5;     // m，和预测位置差太远就认为换了目标
+constexpr double kAssociationGate = 0.15;    // m，欧氏粗门控，防换板/坏观测
+constexpr double kMahalanobisGate = 11.34;   // 3 自由度卡方 99%，硬门控
 
-// 卡尔曼参数。Q 由“目标加速度”刻画，R 由“PnP 位置噪声”刻画。
-constexpr double kProcessAccelVariance = 0.5;          // (m/s^2)^2
-constexpr double kMeasurementVariance = 0.02 * 0.02;   // m^2
+// 卡尔曼参数。CA 模型：过程噪声由“加加速度”刻画，R 由 PnP 位置噪声刻画。
+constexpr double kProcessJerkVariance = 0.2;           // m^2/s^5
+constexpr double kMeasurementVariance = 0.008 * 0.008; // m^2，PnP 位置噪声约 2~8 mm
 constexpr double kInitialPositionVariance = 0.10 * 0.10;  // m^2
 constexpr double kInitialVelocityVariance = 1.0 * 1.0;    // (m/s)^2
+constexpr double kInitialAccelerationVariance = 3.0 * 3.0;  // (m/s^2)^2
 
 constexpr bool kDebugPrint = true;
 
@@ -211,55 +213,68 @@ std::array<cv::Point2f, 4> project_pose_axes(
   return axes;
 }
 
-Eigen::Matrix<double, 6, 6> transition_matrix(double dt) {
-  Eigen::Matrix<double, 6, 6> f = Eigen::Matrix<double, 6, 6>::Identity();
-  f.block<3, 3>(0, 3) = dt * Eigen::Matrix3d::Identity();
+Eigen::Matrix<double, 9, 9> transition_matrix(double dt) {
+  Eigen::Matrix<double, 9, 9> f = Eigen::Matrix<double, 9, 9>::Identity();
+  const Eigen::Matrix3d i = Eigen::Matrix3d::Identity();
+  f.block<3, 3>(0, 3) = dt * i;
+  f.block<3, 3>(0, 6) = 0.5 * dt * dt * i;
+  f.block<3, 3>(3, 6) = dt * i;
   return f;
 }
 
-Eigen::Matrix<double, 6, 6> process_noise(double dt) {
-  Eigen::Matrix<double, 6, 6> q = Eigen::Matrix<double, 6, 6>::Zero();
-  const Eigen::Matrix3d identity = Eigen::Matrix3d::Identity();
-  q.block<3, 3>(0, 0) =
-      kProcessAccelVariance * (dt * dt * dt / 3.0) * identity;
-  q.block<3, 3>(0, 3) =
-      kProcessAccelVariance * (dt * dt / 2.0) * identity;
+Eigen::Matrix<double, 9, 9> process_noise(double dt) {
+  Eigen::Matrix<double, 9, 9> q = Eigen::Matrix<double, 9, 9>::Zero();
+  const Eigen::Matrix3d i = Eigen::Matrix3d::Identity();
+  const double dt2 = dt * dt;
+  const double dt3 = dt2 * dt;
+  const double dt4 = dt3 * dt;
+  const double dt5 = dt4 * dt;
+  q.block<3, 3>(0, 0) = kProcessJerkVariance * (dt5 / 20.0) * i;
+  q.block<3, 3>(0, 3) = kProcessJerkVariance * (dt4 / 8.0) * i;
+  q.block<3, 3>(0, 6) = kProcessJerkVariance * (dt3 / 6.0) * i;
   q.block<3, 3>(3, 0) = q.block<3, 3>(0, 3);
-  q.block<3, 3>(3, 3) = kProcessAccelVariance * dt * identity;
+  q.block<3, 3>(3, 3) = kProcessJerkVariance * (dt3 / 3.0) * i;
+  q.block<3, 3>(3, 6) = kProcessJerkVariance * (dt2 / 2.0) * i;
+  q.block<3, 3>(6, 0) = q.block<3, 3>(0, 6);
+  q.block<3, 3>(6, 3) = q.block<3, 3>(3, 6);
+  q.block<3, 3>(6, 6) = kProcessJerkVariance * dt * i;
   return q;
 }
 
 void kalman_predict(TrackingState& state, double dt) {
-  const Eigen::Matrix<double, 6, 6> f = transition_matrix(dt);
+  const Eigen::Matrix<double, 9, 9> f = transition_matrix(dt);
   state.x = f * state.x;
   state.P = f * state.P * f.transpose() + process_noise(dt);
 }
 
 void kalman_update(TrackingState& state, const Eigen::Vector3d& position) {
-  Eigen::Matrix<double, 3, 6> h = Eigen::Matrix<double, 3, 6>::Zero();
+  Eigen::Matrix<double, 3, 9> h = Eigen::Matrix<double, 3, 9>::Zero();
   h.block<3, 3>(0, 0).setIdentity();
 
   const Eigen::Matrix3d r =
       kMeasurementVariance * Eigen::Matrix3d::Identity();
   const Eigen::Matrix3d s = h * state.P * h.transpose() + r;
-  const Eigen::Matrix<double, 6, 3> k =
+  const Eigen::Matrix<double, 9, 3> k =
       state.P * h.transpose() * s.inverse();
 
   const Eigen::Vector3d innovation = position - h * state.x;
   state.x += k * innovation;
-  state.P = (Eigen::Matrix<double, 6, 6>::Identity() - k * h) * state.P;
+  state.P = (Eigen::Matrix<double, 9, 9>::Identity() - k * h) * state.P;
 }
 
 void initialize_filter(TrackingState& state, const Eigen::Vector3d& position,
                        const Eigen::Vector3d& velocity, TimePoint timestamp) {
   state.initialized = true;
   state.x.head<3>() = position;
-  state.x.tail<3>() = velocity;
+  state.x.segment<3>(3) = velocity;
+  state.x.segment<3>(6).setZero();
   state.P.setZero();
   state.P.topLeftCorner<3, 3>() =
       kInitialPositionVariance * Eigen::Matrix3d::Identity();
-  state.P.bottomRightCorner<3, 3>() =
+  state.P.block<3, 3>(3, 3) =
       kInitialVelocityVariance * Eigen::Matrix3d::Identity();
+  state.P.block<3, 3>(6, 6) =
+      kInitialAccelerationVariance * Eigen::Matrix3d::Identity();
   state.last_update = timestamp;
 }
 
@@ -272,7 +287,8 @@ std::optional<Observation> choose_observation(
   Eigen::Vector3d reference = Eigen::Vector3d::Zero();
   bool has_reference = false;
   if (state.initialized) {
-    reference = state.x.head<3>() + state.x.tail<3>() * prediction_dt;
+    reference = state.x.head<3>() + state.x.segment<3>(3) * prediction_dt +
+                0.5 * state.x.segment<3>(6) * prediction_dt * prediction_dt;
     has_reference = true;
   } else if (state.has_previous) {
     reference = state.previous_position;
@@ -287,16 +303,46 @@ std::optional<Observation> choose_observation(
         });
   }
 
-  const auto best = std::min_element(
-      observations.begin(), observations.end(),
-      [&reference](const Observation& a, const Observation& b) {
-        return (a.p_world - reference).squaredNorm() <
-               (b.p_world - reference).squaredNorm();
-      });
-  if (best == observations.end()) return std::nullopt;
-  if ((best->p_world - reference).norm() > kAssociationGate) {
-    return std::nullopt;
+  // 还没初始化：只有两帧位置，用欧氏最近邻 + 粗门控。
+  if (!state.initialized) {
+    const auto best = std::min_element(
+        observations.begin(), observations.end(),
+        [&reference](const Observation& a, const Observation& b) {
+          return (a.p_world - reference).squaredNorm() <
+                 (b.p_world - reference).squaredNorm();
+        });
+    if (best == observations.end()) return std::nullopt;
+    if ((best->p_world - reference).norm() > kAssociationGate) {
+      return std::nullopt;
+    }
+    return *best;
   }
+
+  // 已初始化：用预测协方差做马氏距离硬门控。
+  // 参考河北科技大学学报的对比：马氏硬门控 ID 正确率 99.65%，
+  // 明显高于最近邻 89.70%；这里不需要 JPDA。
+  const Eigen::Matrix<double, 9, 9> f = transition_matrix(prediction_dt);
+  const Eigen::Matrix<double, 9, 9> p_pred =
+      f * state.P * f.transpose() + process_noise(prediction_dt);
+  const Eigen::Matrix3d s =
+      p_pred.topLeftCorner<3, 3>() +
+      kMeasurementVariance * Eigen::Matrix3d::Identity();
+  const Eigen::Matrix3d s_inv = s.inverse();
+  if (!s_inv.allFinite()) return std::nullopt;
+
+  const Observation* best = nullptr;
+  double best_d2 = kMahalanobisGate;
+  for (const Observation& observation : observations) {
+    const Eigen::Vector3d innovation = observation.p_world - reference;
+    if (innovation.norm() > kAssociationGate) continue;  // 欧氏粗门控
+    const double d2 = innovation.transpose() * s_inv * innovation;
+    if (!std::isfinite(d2)) continue;
+    if (d2 <= best_d2) {
+      best_d2 = d2;
+      best = &observation;
+    }
+  }
+  if (best == nullptr) return std::nullopt;
   return *best;
 }
 
@@ -329,7 +375,10 @@ void print_debug(const std::vector<Armor>& armors,
             << " p_world=(" << target.position.x() << ", "
             << target.position.y() << ", " << target.position.z() << ")"
             << " v=(" << target.velocity.x() << ", " << target.velocity.y()
-            << ", " << target.velocity.z() << ")";
+            << ", " << target.velocity.z() << ")"
+            << " a=(" << target.acceleration.x() << ", "
+            << target.acceleration.y() << ", " << target.acceleration.z()
+            << ")";
   if (has_prediction_error) {
     std::cout << " pred_err=" << prediction_error << "m";
   }
@@ -444,7 +493,8 @@ std::optional<Target> lesson04_tracking(
 
     Target target;
     target.position = state.x.head<3>();
-    target.velocity = state.x.tail<3>();
+    target.velocity = state.x.segment<3>(3);
+    target.acceleration = state.x.segment<3>(6);
     if (kDebugPrint) {
       print_debug(armors, observations, observation, target, 0.0, false);
     }
@@ -472,7 +522,8 @@ std::optional<Target> lesson04_tracking(
 
   Target target;
   target.position = state.x.head<3>();
-  target.velocity = state.x.tail<3>();
+  target.velocity = state.x.segment<3>(3);
+  target.acceleration = state.x.segment<3>(6);
 
   // 5. n ms 预测：p_pred = p_now + v * n，必须在世界系做。
   // n 默认 250 ms，由 TrackingState::prediction_horizon 提供，可运行时修改。
@@ -480,7 +531,8 @@ std::optional<Target> lesson04_tracking(
   double horizon = state.prediction_horizon;
   if (!std::isfinite(horizon) || horizon <= 0.0) horizon = 0.25;
   const Eigen::Vector3d predicted_position =
-      target.position + target.velocity * horizon;
+      target.position + target.velocity * horizon +
+      0.5 * target.acceleration * horizon * horizon;
   if (predicted_position.allFinite()) {
     const Eigen::Vector3d predicted_camera =
         world_to_camera(predicted_position, q, calibration);

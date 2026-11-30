@@ -16,7 +16,10 @@
 - [`docs/lesson02_03_walkthrough.md`](docs/lesson02_03_walkthrough.md)：第二、三讲逐段讲解；
 - [`docs/lesson04_walkthrough_kalman.md`](docs/lesson04_walkthrough_kalman.md)：第四讲实现说明；
 - [`docs/lesson04_lab_notes.md`](docs/lesson04_lab_notes.md)：第四讲实测数据；
-- [`docs/lesson04_research.md`](docs/lesson04_research.md)：第四讲开源调研。
+- [`docs/lesson04_research.md`](docs/lesson04_research.md)：第四讲开源调研；
+- [`docs/lesson05_study_plan.md`](docs/lesson05_study_plan.md)：第五讲教练版学习流程（弹道、提前量、25° 安装角与验收）；
+- [`docs/lesson05_auto_aim_open_source_analysis.md`](docs/lesson05_auto_aim_open_source_analysis.md)：第五讲强队开源自瞄程序拆解（2024–2026 排名、SJTU/SCUT/Tongji/HUST 等代码级分析、延迟与门控）；
+- [`docs/lesson01_05_accuracy_open_source_research.md`](docs/lesson01_05_accuracy_open_source_research.md)：第一到第五讲准确率提升的开源调研与改进路线（主文档）。
 
 ## 目录结构
 
@@ -121,11 +124,12 @@ simulation/simulator/bin/daedalus
 
 ### 常用配置
 
-运行配置位于 `configs/simulation.yaml`。当前仓库已完成第二讲 IO、第三讲传统视觉检测和
-第四讲 PnP + 卡尔曼跟踪；第五讲仍是空骨架。
+运行配置位于 `configs/simulation.yaml`。当前仓库已完成第二讲 IO、第三讲传统视觉检测、
+第四讲 PnP + 卡尔曼跟踪（CA 9 维 + 马氏门控）和第五讲弹道解算/提前量/阶段四门控；
+静止靶与平移靶通过验收，旋转靶仍需要整车模型。
 
 - `display`：是否显示培训图像窗口；
-- `allow_fire`：是否允许最终发射，默认 `false`；
+- `allow_fire`：是否允许最终发射；演示命中时设为 `true`；
 - 相机内参、畸变参数和相机到云台的坐标变换。
 
 仿真场景和靶车由 `simulation/simulator/config.toml` 配置。`[training] enabled=true` 时生成

@@ -228,6 +228,18 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
         armor_height > 1e-3 && armor_width / armor_height > 2.5;
     armor.class_id = -1;  // 传统视觉不做数字识别。
     armor.confidence = 1.0;
+
+    // 训练场景的地面靶车始终在画面下半部（瞄准时约在 57% 高度处）。
+    // 右上角高塔（能量机关/哨站）旋转时，它的灯条也会配成假装甲板，
+    // 中心落在画面上半部。先只保留画面下半部的候选，避免跟踪器锁到塔上。
+    // 以后要专门识别能量机关时，把这个门限改成可配置或去掉。
+    float center_y = 0.0f;
+    for (const auto& corner : armor.corners) center_y += corner.y;
+    center_y *= 0.25f;
+    // 云台仰角较高时目标会落在画面上半部；0.40 会把真实的平移靶一起滤掉。
+    // 0.30 仍能滤掉顶部能量机关/哨塔的误检，同时保留 y≈0.40 高度的靶车。
+    if (center_y < 0.30f * static_cast<float>(image.rows)) continue;
+
     armors.push_back(armor);
   }
 

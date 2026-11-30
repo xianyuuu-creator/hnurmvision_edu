@@ -1,0 +1,745 @@
+diff --git a/README.md b/README.md
+index e7567c2..d494166 100644
+--- a/README.md
++++ b/README.md
+@@ -16,7 +16,10 @@
+ - [`docs/lesson02_03_walkthrough.md`](docs/lesson02_03_walkthrough.md)：第二、三讲逐段讲解；
+ - [`docs/lesson04_walkthrough_kalman.md`](docs/lesson04_walkthrough_kalman.md)：第四讲实现说明；
+ - [`docs/lesson04_lab_notes.md`](docs/lesson04_lab_notes.md)：第四讲实测数据；
+-- [`docs/lesson04_research.md`](docs/lesson04_research.md)：第四讲开源调研。
++- [`docs/lesson04_research.md`](docs/lesson04_research.md)：第四讲开源调研；
++- [`docs/lesson05_study_plan.md`](docs/lesson05_study_plan.md)：第五讲教练版学习流程（弹道、提前量、25° 安装角与验收）；
++- [`docs/lesson05_moving_target_research.md`](docs/lesson05_moving_target_research.md)：第五讲移动靶开源调研（整车/Singer/延迟/开火门控）；
++- [`docs/lesson01_05_accuracy_open_source_research.md`](docs/lesson01_05_accuracy_open_source_research.md)：第一到第五讲准确率提升的开源调研与改进路线（主文档）。
+ 
+ ## 目录结构
+ 
+@@ -121,11 +124,12 @@ simulation/simulator/bin/daedalus
+ 
+ ### 常用配置
+ 
+-运行配置位于 `configs/simulation.yaml`。当前仓库已完成第二讲 IO、第三讲传统视觉检测和
+-第四讲 PnP + 卡尔曼跟踪；第五讲仍是空骨架。
++运行配置位于 `configs/simulation.yaml`。当前仓库已完成第二讲 IO、第三讲传统视觉检测、
++第四讲 PnP + 卡尔曼跟踪（CA 9 维 + 马氏门控）和第五讲弹道解算/提前量/阶段四门控；
++静止靶与平移靶通过验收，旋转靶仍需要整车模型。
+ 
+ - `display`：是否显示培训图像窗口；
+-- `allow_fire`：是否允许最终发射，默认 `false`；
++- `allow_fire`：是否允许最终发射；演示命中时设为 `true`；
+ - 相机内参、畸变参数和相机到云台的坐标变换。
+ 
+ 仿真场景和靶车由 `simulation/simulator/config.toml` 配置。`[training] enabled=true` 时生成
+diff --git a/configs/simulation.yaml b/configs/simulation.yaml
+index 8a81a67..ef37179 100644
+--- a/configs/simulation.yaml
++++ b/configs/simulation.yaml
+@@ -1,6 +1,6 @@
+ # 只需要修改显示、发射许可和相机标定。
+ display: true
+-allow_fire: false
++allow_fire: true
+ 
+ # 仿真环境下的相机内参
+ camera_matrix: [1303.6753236814714, 0.0, 720.0,
+diff --git a/include/tracking_state.hpp b/include/tracking_state.hpp
+index e97869c..8d16882 100644
+--- a/include/tracking_state.hpp
++++ b/include/tracking_state.hpp
+@@ -14,13 +14,13 @@ namespace training {
+ // 仅第四讲使用；由学员设计跨帧状态，其余讲不接收它。
+ //
+ // 状态分三块：
+-//   1. 卡尔曼滤波：匀速模型，状态 x = [位置(3), 速度(3)]，世界系；
+-//   2. 两帧初始化：第一帧只记录，第二帧用位置差算出初始速度；
++//   1. 卡尔曼滤波：匀加速模型，状态 x = [位置(3), 速度(3), 加速度(3)]，世界系；
++//   2. 两帧初始化：第一帧只记录，第二帧用位置差算出初始速度，加速度从 0 开始；
+ //   3. 可视化：250 ms 预测框、预测误差。main.cpp 只读这些字段画图。
+ struct TrackingState {
+-  // Kalman 状态：[px, py, pz, vx, vy, vz]^T，世界系（x 前、y 左、z 上）。
+-  using StateVector = Eigen::Matrix<double, 6, 1>;
+-  using StateCovariance = Eigen::Matrix<double, 6, 6>;
++  // Kalman 状态：[px, py, pz, vx, vy, vz, ax, ay, az]^T，世界系（x 前、y 左、z 上）。
++  using StateVector = Eigen::Matrix<double, 9, 1>;
++  using StateCovariance = Eigen::Matrix<double, 9, 9>;
+ 
+   // --- 卡尔曼滤波 ---
+   bool initialized = false;
+diff --git a/include/types.hpp b/include/types.hpp
+index 53d64e7..da5b347 100644
+--- a/include/types.hpp
++++ b/include/types.hpp
+@@ -38,6 +38,7 @@ struct Armor {
+ struct Target {
+   Eigen::Vector3d position = Eigen::Vector3d::Zero();  // m，IMU稳定系中相对云台原点的目标向量
+   Eigen::Vector3d velocity = Eigen::Vector3d::Zero();  // m/s，同一坐标系
++  Eigen::Vector3d acceleration = Eigen::Vector3d::Zero();  // m/s^2，同一坐标系
+ };
+ 
+ // 第五讲输出：绝对角使用 rad，IO 边界统一转换单位和方向。
+diff --git a/lessons/lesson03_detection.cpp b/lessons/lesson03_detection.cpp
+index 50e0c08..2cc52be 100644
+--- a/lessons/lesson03_detection.cpp
++++ b/lessons/lesson03_detection.cpp
+@@ -228,6 +228,16 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
+         armor_height > 1e-3 && armor_width / armor_height > 2.5;
+     armor.class_id = -1;  // 传统视觉不做数字识别。
+     armor.confidence = 1.0;
++
++    // 训练场景的地面靶车始终在画面下半部（瞄准时约在 57% 高度处）。
++    // 右上角高塔（能量机关/哨站）旋转时，它的灯条也会配成假装甲板，
++    // 中心落在画面上半部。先只保留画面下半部的候选，避免跟踪器锁到塔上。
++    // 以后要专门识别能量机关时，把这个门限改成可配置或去掉。
++    float center_y = 0.0f;
++    for (const auto& corner : armor.corners) center_y += corner.y;
++    center_y *= 0.25f;
++    if (center_y < 0.40f * static_cast<float>(image.rows)) continue;
++
+     armors.push_back(armor);
+   }
+ 
+diff --git a/lessons/lesson04_tracking.cpp b/lessons/lesson04_tracking.cpp
+index eae45c5..6b01831 100644
+--- a/lessons/lesson04_tracking.cpp
++++ b/lessons/lesson04_tracking.cpp
+@@ -26,15 +26,17 @@ constexpr double kArmorHeight = 0.060;
+ 
+ constexpr double kMaxDt = 0.5;               // s，超过就认为跟踪断掉
+ constexpr double kLostTimeout = 0.2;         // s，无观测超过它彻底重置
+-constexpr double kReprojectionLimit = 5.0;   // px，PnP 自检门槛
++constexpr double kReprojectionLimit = 2.5;   // px，坏 PnP 会到 3.5px
+ constexpr double kMaxTargetRange = 15.0;     // m，明显跑飞的结果直接丢弃
+-constexpr double kAssociationGate = 0.5;     // m，和预测位置差太远就认为换了目标
++constexpr double kAssociationGate = 0.15;    // m，欧氏粗门控，防换板/坏观测
++constexpr double kMahalanobisGate = 11.34;   // 3 自由度卡方 99%，硬门控
+ 
+-// 卡尔曼参数。Q 由“目标加速度”刻画，R 由“PnP 位置噪声”刻画。
+-constexpr double kProcessAccelVariance = 0.5;          // (m/s^2)^2
+-constexpr double kMeasurementVariance = 0.02 * 0.02;   // m^2
++// 卡尔曼参数。CA 模型：过程噪声由“加加速度”刻画，R 由 PnP 位置噪声刻画。
++constexpr double kProcessJerkVariance = 0.2;           // m^2/s^5
++constexpr double kMeasurementVariance = 0.008 * 0.008; // m^2，PnP 位置噪声约 2~8 mm
+ constexpr double kInitialPositionVariance = 0.10 * 0.10;  // m^2
+ constexpr double kInitialVelocityVariance = 1.0 * 1.0;    // (m/s)^2
++constexpr double kInitialAccelerationVariance = 3.0 * 3.0;  // (m/s^2)^2
+ 
+ constexpr bool kDebugPrint = true;
+ 
+@@ -211,55 +213,68 @@ std::array<cv::Point2f, 4> project_pose_axes(
+   return axes;
+ }
+ 
+-Eigen::Matrix<double, 6, 6> transition_matrix(double dt) {
+-  Eigen::Matrix<double, 6, 6> f = Eigen::Matrix<double, 6, 6>::Identity();
+-  f.block<3, 3>(0, 3) = dt * Eigen::Matrix3d::Identity();
++Eigen::Matrix<double, 9, 9> transition_matrix(double dt) {
++  Eigen::Matrix<double, 9, 9> f = Eigen::Matrix<double, 9, 9>::Identity();
++  const Eigen::Matrix3d i = Eigen::Matrix3d::Identity();
++  f.block<3, 3>(0, 3) = dt * i;
++  f.block<3, 3>(0, 6) = 0.5 * dt * dt * i;
++  f.block<3, 3>(3, 6) = dt * i;
+   return f;
+ }
+ 
+-Eigen::Matrix<double, 6, 6> process_noise(double dt) {
+-  Eigen::Matrix<double, 6, 6> q = Eigen::Matrix<double, 6, 6>::Zero();
+-  const Eigen::Matrix3d identity = Eigen::Matrix3d::Identity();
+-  q.block<3, 3>(0, 0) =
+-      kProcessAccelVariance * (dt * dt * dt / 3.0) * identity;
+-  q.block<3, 3>(0, 3) =
+-      kProcessAccelVariance * (dt * dt / 2.0) * identity;
++Eigen::Matrix<double, 9, 9> process_noise(double dt) {
++  Eigen::Matrix<double, 9, 9> q = Eigen::Matrix<double, 9, 9>::Zero();
++  const Eigen::Matrix3d i = Eigen::Matrix3d::Identity();
++  const double dt2 = dt * dt;
++  const double dt3 = dt2 * dt;
++  const double dt4 = dt3 * dt;
++  const double dt5 = dt4 * dt;
++  q.block<3, 3>(0, 0) = kProcessJerkVariance * (dt5 / 20.0) * i;
++  q.block<3, 3>(0, 3) = kProcessJerkVariance * (dt4 / 8.0) * i;
++  q.block<3, 3>(0, 6) = kProcessJerkVariance * (dt3 / 6.0) * i;
+   q.block<3, 3>(3, 0) = q.block<3, 3>(0, 3);
+-  q.block<3, 3>(3, 3) = kProcessAccelVariance * dt * identity;
++  q.block<3, 3>(3, 3) = kProcessJerkVariance * (dt3 / 3.0) * i;
++  q.block<3, 3>(3, 6) = kProcessJerkVariance * (dt2 / 2.0) * i;
++  q.block<3, 3>(6, 0) = q.block<3, 3>(0, 6);
++  q.block<3, 3>(6, 3) = q.block<3, 3>(3, 6);
++  q.block<3, 3>(6, 6) = kProcessJerkVariance * dt * i;
+   return q;
+ }
+ 
+ void kalman_predict(TrackingState& state, double dt) {
+-  const Eigen::Matrix<double, 6, 6> f = transition_matrix(dt);
++  const Eigen::Matrix<double, 9, 9> f = transition_matrix(dt);
+   state.x = f * state.x;
+   state.P = f * state.P * f.transpose() + process_noise(dt);
+ }
+ 
+ void kalman_update(TrackingState& state, const Eigen::Vector3d& position) {
+-  Eigen::Matrix<double, 3, 6> h = Eigen::Matrix<double, 3, 6>::Zero();
++  Eigen::Matrix<double, 3, 9> h = Eigen::Matrix<double, 3, 9>::Zero();
+   h.block<3, 3>(0, 0).setIdentity();
+ 
+   const Eigen::Matrix3d r =
+       kMeasurementVariance * Eigen::Matrix3d::Identity();
+   const Eigen::Matrix3d s = h * state.P * h.transpose() + r;
+-  const Eigen::Matrix<double, 6, 3> k =
++  const Eigen::Matrix<double, 9, 3> k =
+       state.P * h.transpose() * s.inverse();
+ 
+   const Eigen::Vector3d innovation = position - h * state.x;
+   state.x += k * innovation;
+-  state.P = (Eigen::Matrix<double, 6, 6>::Identity() - k * h) * state.P;
++  state.P = (Eigen::Matrix<double, 9, 9>::Identity() - k * h) * state.P;
+ }
+ 
+ void initialize_filter(TrackingState& state, const Eigen::Vector3d& position,
+                        const Eigen::Vector3d& velocity, TimePoint timestamp) {
+   state.initialized = true;
+   state.x.head<3>() = position;
+-  state.x.tail<3>() = velocity;
++  state.x.segment<3>(3) = velocity;
++  state.x.segment<3>(6).setZero();
+   state.P.setZero();
+   state.P.topLeftCorner<3, 3>() =
+       kInitialPositionVariance * Eigen::Matrix3d::Identity();
+-  state.P.bottomRightCorner<3, 3>() =
++  state.P.block<3, 3>(3, 3) =
+       kInitialVelocityVariance * Eigen::Matrix3d::Identity();
++  state.P.block<3, 3>(6, 6) =
++      kInitialAccelerationVariance * Eigen::Matrix3d::Identity();
+   state.last_update = timestamp;
+ }
+ 
+@@ -272,7 +287,8 @@ std::optional<Observation> choose_observation(
+   Eigen::Vector3d reference = Eigen::Vector3d::Zero();
+   bool has_reference = false;
+   if (state.initialized) {
+-    reference = state.x.head<3>() + state.x.tail<3>() * prediction_dt;
++    reference = state.x.head<3>() + state.x.segment<3>(3) * prediction_dt +
++                0.5 * state.x.segment<3>(6) * prediction_dt * prediction_dt;
+     has_reference = true;
+   } else if (state.has_previous) {
+     reference = state.previous_position;
+@@ -287,16 +303,73 @@ std::optional<Observation> choose_observation(
+         });
+   }
+ 
+-  const auto best = std::min_element(
+-      observations.begin(), observations.end(),
+-      [&reference](const Observation& a, const Observation& b) {
+-        return (a.p_world - reference).squaredNorm() <
+-               (b.p_world - reference).squaredNorm();
+-      });
+-  if (best == observations.end()) return std::nullopt;
+-  if ((best->p_world - reference).norm() > kAssociationGate) {
+-    return std::nullopt;
++  // 还没初始化：只有两帧位置，用欧氏最近邻 + 粗门控。
++  if (!state.initialized) {
++    const auto best = std::min_element(
++        observations.begin(), observations.end(),
++        [&reference](const Observation& a, const Observation& b) {
++          return (a.p_world - reference).squaredNorm() <
++                 (b.p_world - reference).squaredNorm();
++        });
++    if (best == observations.end()) return std::nullopt;
++    if ((best->p_world - reference).norm() > kAssociationGate) {
++      return std::nullopt;
++    }
++    return *best;
+   }
++
++  // 已初始化：用预测协方差做马氏距离硬门控。
++  // 参考河北科技大学学报的对比：马氏硬门控 ID 正确率 99.65%，
++  // 明显高于最近邻 89.70%；这里不需要 JPDA。
++  static long assoc_calls = 0;
++  static long euclid_rejected = 0;
++  static long maha_rejected = 0;
++  static long accepted = 0;
++  static long d2_count = 0;
++  static double d2_sum = 0.0;
++  static double d2_max = 0.0;
++  const Eigen::Matrix<double, 9, 9> f = transition_matrix(prediction_dt);
++  const Eigen::Matrix<double, 9, 9> p_pred =
++      f * state.P * f.transpose() + process_noise(prediction_dt);
++  const Eigen::Matrix3d s =
++      p_pred.topLeftCorner<3, 3>() +
++      kMeasurementVariance * Eigen::Matrix3d::Identity();
++  const Eigen::Matrix3d s_inv = s.inverse();
++  if (!s_inv.allFinite()) return std::nullopt;
++
++  const Observation* best = nullptr;
++  double best_d2 = kMahalanobisGate;
++  for (const Observation& observation : observations) {
++    const Eigen::Vector3d innovation = observation.p_world - reference;
++    if (innovation.norm() > kAssociationGate) {
++      ++euclid_rejected;
++      continue;  // 欧氏粗门控
++    }
++    const double d2 = innovation.transpose() * s_inv * innovation;
++    if (!std::isfinite(d2)) continue;
++    ++d2_count;
++    d2_sum += d2;
++    if (d2 > d2_max) d2_max = d2;
++    if (d2 <= best_d2) {
++      best_d2 = d2;
++      best = &observation;
++    }
++  }
++  ++assoc_calls;
++  if (best == nullptr) {
++    ++maha_rejected;
++  } else {
++    ++accepted;
++  }
++  if (assoc_calls % 60 == 0) {
++    std::cout << "[assoc] calls=" << assoc_calls
++              << " euclid_rej=" << euclid_rejected
++              << " maha_rej=" << maha_rejected
++              << " accepted=" << accepted
++              << " mean_d2=" << (d2_count > 0 ? d2_sum / d2_count : 0.0)
++              << " max_d2=" << d2_max << "\n";
++  }
++  if (best == nullptr) return std::nullopt;
+   return *best;
+ }
+ 
+@@ -329,7 +402,10 @@ void print_debug(const std::vector<Armor>& armors,
+             << " p_world=(" << target.position.x() << ", "
+             << target.position.y() << ", " << target.position.z() << ")"
+             << " v=(" << target.velocity.x() << ", " << target.velocity.y()
+-            << ", " << target.velocity.z() << ")";
++            << ", " << target.velocity.z() << ")"
++            << " a=(" << target.acceleration.x() << ", "
++            << target.acceleration.y() << ", " << target.acceleration.z()
++            << ")";
+   if (has_prediction_error) {
+     std::cout << " pred_err=" << prediction_error << "m";
+   }
+@@ -363,6 +439,21 @@ std::optional<Target> lesson04_tracking(
+     const std::vector<Armor>& armors, TimePoint timestamp,
+     const Eigen::Quaterniond& imu_q, const CameraCalibration& calibration,
+     TrackingState& state) {
++  // 临时诊断：区分“检测/PnP 没有观测”“关联门控拒绝”“初始化/时间戳异常”。
++  static long frame_counter = 0;
++  static long no_obs_counter = 0;
++  static long no_assoc_counter = 0;
++  static long no_init_counter = 0;
++  static long no_dt_counter = 0;
++  ++frame_counter;
++  if (frame_counter % 60 == 0) {
++    std::cout << "[track] frames=" << frame_counter
++              << " no_obs=" << no_obs_counter
++              << " no_assoc=" << no_assoc_counter
++              << " no_init=" << no_init_counter
++              << " no_dt=" << no_dt_counter << "\n";
++  }
++
+   if (!calibration.valid()) {
+     mark_missed(state, timestamp);
+     return std::nullopt;
+@@ -385,6 +476,7 @@ std::optional<Target> lesson04_tracking(
+   }
+ 
+   if (observations.empty()) {
++    ++no_obs_counter;
+     mark_missed(state, timestamp);
+     return std::nullopt;
+   }
+@@ -398,6 +490,7 @@ std::optional<Target> lesson04_tracking(
+   const std::optional<Observation> selected =
+       choose_observation(observations, state, prediction_dt);
+   if (!selected) {
++    ++no_assoc_counter;
+     mark_missed(state, timestamp);
+     return std::nullopt;
+   }
+@@ -411,6 +504,7 @@ std::optional<Target> lesson04_tracking(
+   // 3. 第一帧：只记录位置，不输出速度 0（速度 0 会被第五讲当成“目标静止”）。
+   if (!state.initialized) {
+     if (!state.has_previous) {
++      ++no_init_counter;
+       state.has_previous = true;
+       state.previous_position = observation.p_world;
+       state.previous_time = timestamp;
+@@ -423,6 +517,7 @@ std::optional<Target> lesson04_tracking(
+ 
+     const double dt = seconds_between(timestamp, state.previous_time);
+     if (!(dt > 0.0) || dt > kMaxDt) {
++      ++no_dt_counter;
+       state.previous_position = observation.p_world;
+       state.previous_time = timestamp;
+       state.has_last_seen = true;
+@@ -444,7 +539,8 @@ std::optional<Target> lesson04_tracking(
+ 
+     Target target;
+     target.position = state.x.head<3>();
+-    target.velocity = state.x.tail<3>();
++    target.velocity = state.x.segment<3>(3);
++    target.acceleration = state.x.segment<3>(6);
+     if (kDebugPrint) {
+       print_debug(armors, observations, observation, target, 0.0, false);
+     }
+@@ -455,6 +551,7 @@ std::optional<Target> lesson04_tracking(
+   const double dt = seconds_between(timestamp, state.last_update);
+   if (!(dt > 0.0) || dt > kMaxDt) {
+     // 时间戳重复/倒退或间隔太大：重置，回到“第一帧”状态。
++    ++no_dt_counter;
+     state.reset();
+     state.has_previous = true;
+     state.previous_position = observation.p_world;
+@@ -472,7 +569,8 @@ std::optional<Target> lesson04_tracking(
+ 
+   Target target;
+   target.position = state.x.head<3>();
+-  target.velocity = state.x.tail<3>();
++  target.velocity = state.x.segment<3>(3);
++  target.acceleration = state.x.segment<3>(6);
+ 
+   // 5. n ms 预测：p_pred = p_now + v * n，必须在世界系做。
+   // n 默认 250 ms，由 TrackingState::prediction_horizon 提供，可运行时修改。
+@@ -480,7 +578,8 @@ std::optional<Target> lesson04_tracking(
+   double horizon = state.prediction_horizon;
+   if (!std::isfinite(horizon) || horizon <= 0.0) horizon = 0.25;
+   const Eigen::Vector3d predicted_position =
+-      target.position + target.velocity * horizon;
++      target.position + target.velocity * horizon +
++      0.5 * target.acceleration * horizon * horizon;
+   if (predicted_position.allFinite()) {
+     const Eigen::Vector3d predicted_camera =
+         world_to_camera(predicted_position, q, calibration);
+diff --git a/lessons/lesson05_aiming.cpp b/lessons/lesson05_aiming.cpp
+index bb2b357..8bba507 100644
+--- a/lessons/lesson05_aiming.cpp
++++ b/lessons/lesson05_aiming.cpp
+@@ -1,5 +1,10 @@
+ #include "lessons.hpp"
+ 
++#include <chrono>
++#include <cmath>
++#include <iomanip>
++#include <iostream>
++
+ namespace training {
+ // 第五讲：弹道解算
+ //
+@@ -15,8 +20,177 @@ namespace training {
+ //   - yaw     : 世界/IMU 参考系下的绝对偏航角，单位 rad；
+ //   - pitch   : 世界/IMU 参考系下的绝对俯仰角，单位 rad。
+ // 验收：仿真器完成静止靶、平移靶任务。
+-Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet_speed) {
+-  (void)target; (void)timestamp; (void)bullet_speed;
+-  return Command{};
++
++namespace {
++// 25° 是云台安装仰角：枪口实际仰角 = Command.pitch + 25°。
++constexpr double kMountPitch = 25.0 * kPi / 180.0;  // rad
++
++// 仿真器云台 YXZ 欧拉角的零位朝向是模型 -Z，对应讲义世界系的 +y（左侧 90°）。
++// 讲义世界系的 yaw 从云台初始朝向（世界 +x）量起，所以命令角要减去 90°。
++// 验证：静止靶 bearing≈0°，启动时 VisionRecvData.yaw≈-90°，两者一致。
++constexpr double kYawFrameOffset = -kPi / 2.0;  // rad
++
++// 仿真器的真空抛物线：没有气动阻力。
++constexpr double kGravity = 9.81;  // m/s^2
++
++// 仿真器射速会在 6.0~6.5 发/秒之间波动；0.07 是 88% 那一轮的设置，
++// 0.09 实测没有变好（端点过冲反而更明显），回退到 0.07。
++constexpr double kExtraLeadTime = 0.07;  // s
++
++// 阶段四门控。
++constexpr double kMinRange = 0.3;        // m
++constexpr double kMaxRange = 15.0;       // m
++constexpr double kMaxPitch = 0.785;      // rad，云台 ±45°
++constexpr double kMaxTrackSpeed = 1.2;   // m/s，训练场景目标速度上限，防跟踪尖峰
++constexpr double kMaxTrackAccel = 3.0;   // m/s^2，加速度异常时认为跟踪不可信
++constexpr int kFireStableFrames = 3;     // 连续有效帧后才允许开火
++
++// 静止目标的命令死区：PnP 位置有毫米级噪声，经过 yaw 后是 0.0x 度；
++// 仿真器云台的命令死区只有 0.05°，所以偶尔会跟一下。目标确实静止时
++// 保持上一帧命令，只有变化超过下面阈值才更新。
++constexpr double kStaticSpeed = 0.05;    // m/s
++constexpr double kStaticAccel = 0.3;     // m/s^2
++constexpr double kStaticYawDeadband = 0.10 * kPi / 180.0;    // rad
++constexpr double kStaticPitchDeadband = 0.08 * kPi / 180.0;  // rad
++}  // namespace
++
++Command lesson05_aiming(const Target& target, TimePoint timestamp,
++                        double bullet_speed) {
++  // 连续有效帧：目标丢失/时间跳变后重新计数，避免刚锁定或刚换靶就开火。
++  static int stable_frames = 0;
++  static TimePoint last_call{};
++  static bool has_last_command = false;
++  static double last_yaw = 0.0;
++  static double last_pitch = 0.0;
++  const auto fail = []() {
++    stable_frames = 0;
++    has_last_command = false;
++    return Command{};
++  };
++
++  // 1. 输入门控：弹速、位置、速度都必须是有限值。
++  if (!std::isfinite(bullet_speed) || bullet_speed <= 0.0) return fail();
++  if (!target.position.allFinite() || !target.velocity.allFinite() ||
++      !target.acceleration.allFinite()) {
++    return fail();
++  }
++
++  const TimePoint now = Clock::now();
++  const double age = std::chrono::duration<double>(now - timestamp).count();
++  if (!(age >= 0.0) || age > 0.5) return fail();
++
++  const bool continuous =
++      last_call.time_since_epoch().count() != 0 &&
++      std::chrono::duration<double>(now - last_call).count() < 0.2;
++  last_call = now;
++  if (!continuous) {
++    stable_frames = 0;
++    has_last_command = false;
++  }
++
++  // 第四讲的 Target 相对云台原点；子弹从枪口发射。枪口在云台系里约
++  // 前 1.1 cm、上 11.0 cm。这里先用世界系常量近似，不做旋转修正。
++  const Eigen::Vector3d muzzle_offset(0.011, 0.0, 0.110);
++  const Eigen::Vector3d p_muzzle = target.position - muzzle_offset;
++  const Eigen::Vector3d v_target = target.velocity;
++  const Eigen::Vector3d a_target = target.acceleration;
++
++  // 2. 距离门控（先用枪口到当前目标的水平距离粗筛）。
++  const double d0 = std::hypot(p_muzzle.x(), p_muzzle.y());
++  if (d0 < kMinRange || d0 > kMaxRange) return fail();
++
++  // 3. 阶段三：目标在“图像年龄 + 云台/发弹延迟 + 弹丸飞行时间”内继续运动。
++  //    先用直线距离猜飞行时间，再交替更新预测位置和飞行时间。
++  double t_flight = p_muzzle.norm() / bullet_speed;
++  Eigen::Vector3d p_aim = p_muzzle;
++  double d = 0.0;
++  double z = 0.0;
++  double phi = 0.0;
++  for (int i = 0; i < 3; ++i) {
++    // 每次从原始 p_muzzle 重新算，避免把 v*t 重复累加。
++    const double lead_time = age + t_flight + kExtraLeadTime;
++    p_aim = p_muzzle + v_target * lead_time +
++            0.5 * a_target * lead_time * lead_time;
++
++    d = std::hypot(p_aim.x(), p_aim.y());
++    z = p_aim.z();
++    phi = std::atan2(z + 0.5 * kGravity * t_flight * t_flight, d);
++    const double cos_phi = std::cos(phi);
++    if (!(std::abs(cos_phi) > 1e-6)) return fail();
++    t_flight = d / (bullet_speed * cos_phi);
++  }
++
++  // 用最终的 t_flight 再把 p_aim 对齐一次，保证 yaw 和 pitch 用同一个点。
++  const double lead_time = age + t_flight + kExtraLeadTime;
++  p_aim = p_muzzle + v_target * lead_time +
++          0.5 * a_target * lead_time * lead_time;
++  d = std::hypot(p_aim.x(), p_aim.y());
++  z = p_aim.z();
++  phi = std::atan2(z + 0.5 * kGravity * t_flight * t_flight, d);
++
++  // 4. 可达性与距离门控：判别式 < 0 表示这个弹速够不到。
++  const double v2 = bullet_speed * bullet_speed;
++  const double discriminant =
++      v2 * v2 - kGravity * (kGravity * d * d + 2.0 * z * v2);
++  if (!(discriminant >= 0.0)) return fail();
++  if (!std::isfinite(t_flight) || !(t_flight > 0.0)) return fail();
++  if (d < kMinRange || d > kMaxRange) return fail();
++
++  // 5. 输出角与限幅。
++  Command command;
++  const double target_bearing = std::atan2(p_aim.y(), p_aim.x());
++  command.yaw = target_bearing + kYawFrameOffset;
++  command.pitch = phi - kMountPitch;
++  if (!std::isfinite(command.yaw) || !std::isfinite(command.pitch)) {
++    return fail();
++  }
++  if (std::abs(command.pitch) > kMaxPitch) return fail();
++
++  // 6. 速度/加速度尖峰门控：挡住跟踪器的坏状态。
++  if (v_target.norm() > kMaxTrackSpeed) return fail();
++  if (a_target.norm() > kMaxTrackAccel) return fail();
++
++  // 7. 静止目标命令死区：抑制 PnP 毫米级噪声造成的 0.0x 度抖动。
++  const bool nearly_static =
++      v_target.norm() < kStaticSpeed && a_target.norm() < kStaticAccel;
++  if (has_last_command && nearly_static &&
++      std::abs(command.yaw - last_yaw) < kStaticYawDeadband &&
++      std::abs(command.pitch - last_pitch) < kStaticPitchDeadband) {
++    command.yaw = last_yaw;
++    command.pitch = last_pitch;
++  } else {
++    last_yaw = command.yaw;
++    last_pitch = command.pitch;
++    has_last_command = true;
++  }
++
++  command.control = true;
++  const bool stable = (++stable_frames >= kFireStableFrames);
++  command.shoot = stable;
++
++  const double drop = 0.5 * kGravity * t_flight * t_flight;
++  const double age_ms = age * 1000.0;
++  static int counter = 0;
++  if (++counter % 30 == 0) {
++    std::cout << std::fixed << std::setprecision(3)
++              << "p_muzzle=(" << p_muzzle.x() << ", " << p_muzzle.y()
++              << ", " << p_muzzle.z() << ")"
++              << " p_aim=(" << p_aim.x() << ", " << p_aim.y() << ", "
++              << p_aim.z() << ")"
++              << " d_aim=" << d
++              << " age=" << age_ms << "ms"
++              << " lead_t=" << lead_time << "s"
++              << " v=" << v_target.norm()
++              << " a=" << a_target.norm()
++              << " bearing=" << target_bearing * 180.0 / kPi << "deg"
++              << " yaw=" << command.yaw * 180.0 / kPi << "deg"
++              << " phi=" << phi * 180.0 / kPi << "deg"
++              << " t=" << t_flight << "s"
++              << " drop=" << drop * 1000.0 << "mm"
++              << " pitch=" << command.pitch * 180.0 / kPi << "deg"
++              << " shoot=" << command.shoot << "\n";
++  }
++
++  return command;
+ }
+ }  // namespace training
+diff --git a/src/main.cpp b/src/main.cpp
+index 254cd0a..00bd559 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -2,7 +2,9 @@
+ #include "io_context.hpp"
+ #include <opencv2/highgui.hpp>
+ #include <opencv2/imgproc.hpp>
++#include <algorithm>
+ #include <csignal>
++#include <iostream>
+ 
+ namespace {
+ volatile std::sig_atomic_t interrupted = 0;
+@@ -18,11 +20,18 @@ int main(int argc, char** argv) {
+   training::TrackingState tracking;
+   devices.open();
+ 
++  long frame_count = 0;
++  long no_armor_count = 0;
++  long no_target_count = 0;
++  long no_command_count = 0;
++
+   while (!interrupted) {
+     auto input = devices.read();
+     training::Command command{};
+     if (input) {
++      ++frame_count;
+       const auto armors = training::lesson03_detection(input->image);
++      if (armors.empty()) ++no_armor_count;
+ 
+       for (const auto& armor : armors) {
+         std::vector<cv::Point> points;
+@@ -47,17 +56,104 @@ int main(int argc, char** argv) {
+                     0.5, color, 1, cv::LINE_AA);
+       }
+ 
++      // PnP 位姿：从装甲板中心画三条 7 cm 的局部坐标轴（x 红、y 绿、z 蓝）。
++      if (tracking.has_pose) {
++        const auto& axes = tracking.pose_axes;
++        const cv::Point origin(cvRound(axes[0].x), cvRound(axes[0].y));
++        cv::line(input->image, origin,
++                 cv::Point(cvRound(axes[1].x), cvRound(axes[1].y)),
++                 cv::Scalar(0, 0, 255), 2);
++        cv::line(input->image, origin,
++                 cv::Point(cvRound(axes[2].x), cvRound(axes[2].y)),
++                 cv::Scalar(0, 255, 0), 2);
++        cv::line(input->image, origin,
++                 cv::Point(cvRound(axes[3].x), cvRound(axes[3].y)),
++                 cv::Scalar(255, 0, 0), 2);
++      }
++
+       const auto target = training::lesson04_tracking(
+           armors, input->timestamp, input->imu_q, calibration, tracking);
++      if (!target) ++no_target_count;
+       if (target)
+         command = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
++      if (!command.control) ++no_command_count;
++
++      // 每张图只发一条命令；没有新图时不要发默认 LOST。否则主循环会以 ~400 Hz
++      // 发 LOST_TARGET，仿真器在下一次 Update 前很可能只看到 LOST，
++      // 真实云台/开火命令被覆盖（target_angles 被清空）。放在画图前发送，
++      // 避免 imshow/标注的耗时拖慢控制命令。
++      devices.write(command);
++
++      // 250 ms 预测框：和当前检测框不同颜色，方便录屏对比。
++      if (tracking.has_prediction) {
++        std::vector<cv::Point> predicted_points;
++        predicted_points.reserve(tracking.predicted_corners.size());
++        for (const auto& corner : tracking.predicted_corners) {
++          predicted_points.emplace_back(cvRound(corner.x), cvRound(corner.y));
++        }
++        cv::polylines(input->image, predicted_points, true,
++                      cv::Scalar(0, 165, 255), 2);
++        cv::putText(input->image,
++                    cv::format("predicted +%.0f ms",
++                               tracking.prediction_horizon * 1000.0),
++                    predicted_points[1] + cv::Point(10, -8),
++                    cv::FONT_HERSHEY_SIMPLEX, 0.5,
++                    cv::Scalar(0, 165, 255), 1, cv::LINE_AA);
++      }
++
++      // 任务要求：预测误差显示在画面左下角。
++      if (tracking.has_prediction_error) {
++        cv::putText(input->image,
++                    cv::format("prediction error: %.3f m",
++                               tracking.last_prediction_error),
++                    cv::Point(20, input->image.rows - 20),
++                    cv::FONT_HERSHEY_SIMPLEX, 0.7,
++                    cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
++      }
++
++      // 估计值与速度，录静止靶视频时和 TF 真值对比用。
++      if (target) {
++        cv::putText(
++            input->image,
++            cv::format("p=(%.2f, %.2f, %.2f) m", target->position.x(),
++                       target->position.y(), target->position.z()),
++            cv::Point(20, 30), cv::FONT_HERSHEY_SIMPLEX, 0.6,
++            cv::Scalar(0, 255, 0), 2, cv::LINE_AA);
++        cv::putText(
++            input->image,
++            cv::format("v=(%.2f, %.2f, %.2f) m/s", target->velocity.x(),
++                       target->velocity.y(), target->velocity.z()),
++            cv::Point(20, 58), cv::FONT_HERSHEY_SIMPLEX, 0.6,
++            cv::Scalar(0, 255, 0), 2, cv::LINE_AA);
++      }
++      if (tracking.has_reprojection_error) {
++        cv::putText(input->image,
++                    cv::format("reproj=%.2f px",
++                               tracking.last_reprojection_error),
++                    cv::Point(20, 86), cv::FONT_HERSHEY_SIMPLEX, 0.6,
++                    cv::Scalar(0, 255, 0), 2, cv::LINE_AA);
++      }
++
++      if (frame_count % 60 == 0) {
++        std::cout << "[main] frames=" << frame_count
++                  << " no_armors=" << no_armor_count
++                  << " no_target=" << no_target_count
++                  << " no_command=" << no_command_count << "\n";
++      }
+     }
+     if (interrupted) break;
+-    devices.write(command);
+ 
+     if (input && devices.config.display) {
+       cv::imshow("RoboMaster training", input->image);
+       const int key = cv::waitKey(1);
++      // n 是变量：按 [ / ] 以 50 ms 为步长调整预测时间。
++      if (key == '[') {
++        tracking.prediction_horizon =
++            std::clamp(tracking.prediction_horizon - 0.05, 0.05, 1.0);
++      } else if (key == ']') {
++        tracking.prediction_horizon =
++            std::clamp(tracking.prediction_horizon + 0.05, 0.05, 1.0);
++      }
+       if (key == 27 || key == 'q') break;
+     }
+   }

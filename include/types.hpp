@@ -38,6 +38,7 @@ struct Armor {
 struct Target {
   Eigen::Vector3d position = Eigen::Vector3d::Zero();  // m，IMU稳定系中相对云台原点的目标向量
   Eigen::Vector3d velocity = Eigen::Vector3d::Zero();  // m/s，同一坐标系
+  Eigen::Vector3d acceleration = Eigen::Vector3d::Zero();  // m/s^2，同一坐标系
 };
 
 // 第五讲输出：绝对角使用 rad，IO 边界统一转换单位和方向。

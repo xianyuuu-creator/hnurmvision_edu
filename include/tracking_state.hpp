@@ -14,13 +14,13 @@ namespace training {
 // 仅第四讲使用；由学员设计跨帧状态，其余讲不接收它。
 //
 // 状态分三块：
-//   1. 卡尔曼滤波：匀速模型，状态 x = [位置(3), 速度(3)]，世界系；
-//   2. 两帧初始化：第一帧只记录，第二帧用位置差算出初始速度；
+//   1. 卡尔曼滤波：匀加速模型，状态 x = [位置(3), 速度(3), 加速度(3)]，世界系；
+//   2. 两帧初始化：第一帧只记录，第二帧用位置差算出初始速度，加速度从 0 开始；
 //   3. 可视化：250 ms 预测框、预测误差。main.cpp 只读这些字段画图。
 struct TrackingState {
-  // Kalman 状态：[px, py, pz, vx, vy, vz]^T，世界系（x 前、y 左、z 上）。
-  using StateVector = Eigen::Matrix<double, 6, 1>;
-  using StateCovariance = Eigen::Matrix<double, 6, 6>;
+  // Kalman 状态：[px, py, pz, vx, vy, vz, ax, ay, az]^T，世界系（x 前、y 左、z 上）。
+  using StateVector = Eigen::Matrix<double, 9, 1>;
+  using StateCovariance = Eigen::Matrix<double, 9, 9>;
 
   // --- 卡尔曼滤波 ---
   bool initialized = false;
