@@ -169,6 +169,73 @@ E003：
 
 ---
 
+### E004 平移 DPS≥80 + 旋转整车预测 + 多距离测试环境（进行中，2026-11-30）
+
+```text
+E编号：E004
+日期：2026-11-30（电脑睡眠中断，重启后继续）
+代码版本：main @ 213c1dd，工作区 clean（尚未改动）
+配置摘要：暂无改动；基线参照 2026-11-28 平移轮
+
+一、现象
+- 2026-11-28 平移轮：146 发 / 127 中 / 87.0% / DPS=62.97 / 20.17 s
+  （training_scores.json，target=1）。
+- 用户目标：平移 DPS ≥ 80；旋转靶增加整车预测；环境支持不同距离；推 GitHub。
+
+二、证据
+- 发射链路：仿真器 FireRateLimiter 10 Hz（plugin.rs:415/564）+ 冷却 0.05 s
+  （projectile.rs:75）；vision 循环约 35 Hz（lessons01_03_code_thinking.md:662），
+  每张新图一条命令、FIRE 为电平 ⇒ 发/秒上限 10 Hz。
+- 实测 7.24 发/秒 ⇒ FIRE 占空比约 72%，是 DPS 的第一杠杆。
+  DPS≥80 需要 ≥8.0 命中/秒 ⇒ 占空比拉满 + 命中率 ≥80%。
+- 旋转靶失效链见 D004；整车方案按 lesson05_auto_aim_open_source_analysis.md §6.4。
+
+三、根因假设
+- 占空比丢失：lesson04 单帧丢检即返回 nullopt（发 LOST），
+  lesson05 fail() 重置 stable_frames（再等 3 帧）。[待验证]
+- 旋转靶：单板模型无法表达换板，需整车状态。[D004 已定位]
+
+四、用户方案（原话要点）
+- "将平移 dps 修改至 80 以上"（确认为计分 DPS）、"旋转增加整车预测"；
+- "调整出可以满足不同距离的测试环境"；完成后推 GitHub。
+
+五、改动（计划，按顺序执行）
+- A 环境（已实现，2026-11-30）：config.rs 的 targets_x: f32 改为
+  targets_distance: [f32;3]（米，自 observer，按 [静止,平移,旋转] 排列）；
+  training.rs 按各自距离摆放；setup.rs 地板按 x 范围加长覆盖；
+  config.toml 改为数组并给近 2 m / 中 3 m / 远 5 m 示例；仿真器已重编译。
+- B 平移（已实现，2026-11-30，待验证）：
+  - lesson04：新增 hold_target()——丢检/关联失败 <0.2 s 内用 CA 外推继续输出，
+    不再立刻发 LOST；超时仍 reset。
+  - lesson05：fail() 改为软失败——当帧 control=false 但不再重置 stable_frames；
+    连续性断掉/age 超限仍重置。
+  - main.cpp：每 100 帧打印 [duty] target/control/fire 占比。
+- C 旋转（已实现，2026-11-30，待验证）：
+  - types.hpp：Target 增加整车字段（has_vehicle/center/center_velocity/
+    yaw/omega/radius/plate_count）。
+  - tracking_state.hpp：VehicleFilter（9 维 [车心,速度,r,θ,ω]）与 CA 并行。
+  - lesson04：observe_armor 算板外法线世界朝向角；vehicle_observe/update
+    （槽位匹配 + EKF + 马氏门控）；vehicle_active 按 |ω|≥0.8、σ_ω<0.1、
+    ≥10 次更新接管输出；连续 15 次拒观测自动重初始化。
+  - lesson05：整车模式用选板预测替代线性外推（θ+ω·t_total，选命中时刻
+    最正对枪口的板），弹道迭代/门控不变。
+- D 文档：dev_log/defense_qa/README 同步（进行中）。
+
+六、验证
+[待执行] 15 s / 2 s 重锁 / 四项 / 两轮；记录 shots/hits/accuracy/DPS。
+单变量验证顺序：先 B（平移占空比），再 C（旋转），A 环境穿插。
+B 验证口令：平移靶 F6/F7，看终端 [duty] fire 占比是否 ≈100%、
+training_scores.json 发/秒是否 ≈10、DPS 是否 ≥80。
+C 验证口令：旋转靶 F6/F7，看 [lesson04-vehicle] omega≈2.0 rad/s、
+omega_sigma 收敛 <0.1、命中率相比旧版 28.70% 的变化。
+
+七、结论
+[待执行] 每步有效/无效单独判定；回退记录保留。
+```
+
+---
+
+
 ## 4. 历史回退与反面记录
 
 > 这些是旧版调试中已经验证过的“不要重复”的坑。保留在此，答辩时可用来

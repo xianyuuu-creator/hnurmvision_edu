@@ -62,8 +62,11 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   static bool has_last_command = false;
   static double last_yaw = 0.0;
   static double last_pitch = 0.0;
+  // 软失败：当帧不给云台/开火指令，但**不**打断 stable_frames 连续计数。
+  // 门控失败大多是单帧尖峰（距离/俯仰/速度边界），下一帧就会恢复；
+  // 重置计数会让每个尖峰都再禁射 3 帧，实测平移靶因此少发约 1/4 的弹。
+  // 真正的"重新锁定"由第四讲丢失重置 + 下面的 continuous 判定负责。
   const auto fail = []() {
-    stable_frames = 0;
     has_last_command = false;
     return Command{};
   };
@@ -101,6 +104,36 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
 
   // 3. 阶段三：目标在“图像年龄 + 云台/发弹延迟 + 弹丸飞行时间”内继续运动。
   //    先用直线距离猜飞行时间，再交替更新预测位置和飞行时间。
+  //
+  //    旋转靶（整车模式）：线性外推 p + vT 会把预测点甩到车体外，必须换成
+  //    整车预测——车心平移 + 板绕车心旋转，选命中时刻最正对枪口的那块板：
+  //      theta_fire = yaw + omega * lead_time
+  //      p_aim = center + center_velocity * lead_time
+  //              + radius * u(theta_fire + slot * 2π/N)
+  const bool vehicle_mode = target.has_vehicle && target.plate_count > 0 &&
+                            std::isfinite(target.yaw) &&
+                            std::isfinite(target.omega) &&
+                            std::isfinite(target.radius) && target.radius > 0.0;
+  const Eigen::Vector3d center = target.center;
+  // 枪口在车心系里的方向：板只有正对枪口才可见/可命中。
+  const double phi_shoot = std::atan2(p_muzzle.y(), p_muzzle.x()) + kPi;
+  const auto predict_aim = [&](double lead_time) -> Eigen::Vector3d {
+    if (!vehicle_mode) {
+      return p_muzzle + v_target * lead_time +
+             0.5 * a_target * lead_time * lead_time;
+    }
+    const double theta_fire = target.yaw + target.omega * lead_time;
+    const int slot = static_cast<int>(std::lround(
+        std::remainder(phi_shoot - theta_fire, 2.0 * kPi) *
+        target.plate_count / (2.0 * kPi)));
+    const double phi_plate =
+        theta_fire + slot * 2.0 * kPi / target.plate_count;
+    const Eigen::Vector3d plate_dir(std::cos(phi_plate),
+                                    std::sin(phi_plate), 0.0);
+    return center + target.center_velocity * lead_time +
+           target.radius * plate_dir;
+  };
+
   double t_flight = p_muzzle.norm() / bullet_speed;
   Eigen::Vector3d p_aim = p_muzzle;
   double d = 0.0;
@@ -109,8 +142,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   for (int i = 0; i < 3; ++i) {
     // 每次从原始 p_muzzle 重新算，避免把 v*t 重复累加。
     const double lead_time = age + t_flight + kExtraLeadTime;
-    p_aim = p_muzzle + v_target * lead_time +
-            0.5 * a_target * lead_time * lead_time;
+    p_aim = predict_aim(lead_time);
 
     d = std::hypot(p_aim.x(), p_aim.y());
     z = p_aim.z();
@@ -122,8 +154,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
 
   // 用最终的 t_flight 再把 p_aim 对齐一次，保证 yaw 和 pitch 用同一个点。
   const double lead_time = age + t_flight + kExtraLeadTime;
-  p_aim = p_muzzle + v_target * lead_time +
-          0.5 * a_target * lead_time * lead_time;
+  p_aim = predict_aim(lead_time);
   d = std::hypot(p_aim.x(), p_aim.y());
   z = p_aim.z();
   phi = std::atan2(z + 0.5 * kGravity * t_flight * t_flight, d);

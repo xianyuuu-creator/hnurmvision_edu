@@ -39,6 +39,20 @@ struct Target {
   Eigen::Vector3d position = Eigen::Vector3d::Zero();  // m，IMU稳定系中相对云台原点的目标向量
   Eigen::Vector3d velocity = Eigen::Vector3d::Zero();  // m/s，同一坐标系
   Eigen::Vector3d acceleration = Eigen::Vector3d::Zero();  // m/s^2，同一坐标系
+
+  // --- 整车状态（第四讲旋转靶输出，第五讲按转速二选一）---
+  // 单装甲板线性模型无法表达"车体绕中心旋转 + 换板"，旋转靶时第四讲
+  // 输出整车状态；第五讲看到 has_vehicle 且 |omega| 足够大时改用整车预测：
+  //   预测时刻板朝向 yaw_pred = yaw + omega * t_total；
+  //   选命中时刻最正对枪口的那块板 i*；
+  //   p_armor = center + center_velocity * t_total + radius * u(yaw_pred + i* * 2π/N)。
+  bool has_vehicle = false;
+  Eigen::Vector3d center = Eigen::Vector3d::Zero();  // 车心位置，m，同一坐标系
+  Eigen::Vector3d center_velocity = Eigen::Vector3d::Zero();  // 车心速度，m/s
+  double yaw = 0.0;      // 车体 yaw（rad，槽位 0 的参考角，世界系水平面）
+  double omega = 0.0;    // 车体 yaw 角速度，rad/s（绕世界系 z 轴）
+  double radius = 0.0;   // 装甲板到车心的水平半径，m
+  int plate_count = 4;   // 装甲板数（哨兵/步兵均为 4 块，90° 间隔）
 };
 
 // 第五讲输出：绝对角使用 rad，IO 边界统一转换单位和方向。

@@ -17,6 +17,50 @@ namespace training {
 //   1. 卡尔曼滤波：匀加速模型，状态 x = [位置(3), 速度(3), 加速度(3)]，世界系；
 //   2. 两帧初始化：第一帧只记录，第二帧用位置差算出初始速度，加速度从 0 开始；
 //   3. 可视化：250 ms 预测框、预测误差。main.cpp 只读这些字段画图。
+//
+// 旋转靶另外维护一个整车滤波器（VehicleFilter）：单装甲板 CA 无法表达
+// "车体绕中心旋转 + 换板"，整车滤波把观测（板位置 + 板朝向角）解释成
+// 车心平移 + 绕竖直轴旋转，换板只改变槽位、不打断状态。
+struct VehicleFilter {
+  // 状态 x = [cx, cy, cz, vcx, vcy, vcz, r, theta, omega]^T
+  //   c     : 车心位置（世界系，x 前 / y 左 / z 上）
+  //   vc    : 车心速度
+  //   r     : 装甲板到车心的水平半径
+  //   theta : 车体 yaw（槽位 0 的参考角，不换行不缠绕，可连续增长）
+  //   omega : 车体 yaw 角速度（绕世界系 z 轴）
+  // 测量 z = [p_x, p_y, p_z, theta_plate]：板位置 + 板外法线的水平朝向角。
+  using StateVector = Eigen::Matrix<double, 9, 1>;
+  using StateCovariance = Eigen::Matrix<double, 9, 9>;
+
+  bool initialized = false;
+  TimePoint last_update{};  // 上一次成功测量更新的时刻
+  StateVector x = StateVector::Zero();
+  StateCovariance P = StateCovariance::Identity();
+  int updates = 0;          // 初始化后的成功更新次数（收敛判定用）
+  int rejections = 0;       // 连续被拒观测数，超限后重新初始化
+
+  // omega 初始化的前一帧缓存：同一块板的两帧朝向差 / dt。
+  bool has_last_obs = false;
+  double last_obs_yaw = 0.0;
+  TimePoint last_obs_time{};
+
+  // 最近一次成功更新的板位置（世界系），用于无观测帧的输出。
+  Eigen::Vector3d last_plate = Eigen::Vector3d::Zero();
+
+  void reset() {
+    initialized = false;
+    last_update = TimePoint{};
+    x.setZero();
+    P.setIdentity();
+    updates = 0;
+    rejections = 0;
+    has_last_obs = false;
+    last_obs_yaw = 0.0;
+    last_obs_time = TimePoint{};
+    last_plate.setZero();
+  }
+};
+
 struct TrackingState {
   // Kalman 状态：[px, py, pz, vx, vy, vz, ax, ay, az]^T，世界系（x 前、y 左、z 上）。
   using StateVector = Eigen::Matrix<double, 9, 1>;
@@ -36,6 +80,9 @@ struct TrackingState {
   // --- 丢失判定 ---
   bool has_last_seen = false;
   TimePoint last_seen{};
+
+  // --- 整车滤波器（旋转靶）；独立于上面的单板 CA，不随 reset() 清空 ---
+  VehicleFilter vehicle;
 
   // --- 250 ms 预测可视化 ---
   // 预测时间 n（秒）。默认 0.25 s = 250 ms；可以在 main/config 里改成变量。

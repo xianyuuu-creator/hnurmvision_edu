@@ -77,17 +77,25 @@ pub fn setup(
     ));
 
     if config.training.enabled {
+        // 地板覆盖三台靶车的全部 x 距离（近/中/远可配），z 方向仍是 3.2 m。
+        let xs: Vec<f32> = config.training.targets_distance
+            .iter()
+            .map(|d| config.training.observer[0] + d)
+            .collect();
+        let (x_min, x_max) = (xs.iter().copied().fold(f32::INFINITY, f32::min),
+                              xs.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+        let floor_x_len = x_max - x_min + 2.0;
         commands.spawn((
             Name::new("TRAINING_TARGET_FLAT_FLOOR"),
-            Mesh3d(meshes.add(Cuboid::new(3.2, 0.08, 3.2))),
+            Mesh3d(meshes.add(Cuboid::new(floor_x_len, 0.08, 3.2))),
             MeshMaterial3d(materials.add(StandardMaterial {
                 base_color: Color::srgb(0.10, 0.11, 0.12),
                 perceptual_roughness: 0.9,
                 ..default()
             })),
-            Transform::from_xyz(config.training.targets_x, -0.285, 0.0),
+            Transform::from_xyz((x_min + x_max) * 0.5, -0.285, 0.0),
             RigidBody::Static,
-            Collider::cuboid(1.6, 0.04, 1.6),
+            Collider::cuboid(floor_x_len * 0.5, 0.04, 1.6),
             layer_env,
             Friction::new(0.5),
         ));

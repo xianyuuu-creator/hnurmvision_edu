@@ -456,7 +456,12 @@ pub struct TrainingConfig {
     pub damage_per_hit: f64,
     pub enabled: bool,
     pub observer: [f32; 3],
-    pub targets_x: f32,
+    /// Distance from the observer to each target along the observer's +x axis,
+    /// in meters, indexed by target kind: [static, translating, rotating].
+    /// Replaces the old single `targets_x`, so each test item can be practised
+    /// at its own distance (static near/far share the static target: edit its
+    /// entry between runs).
+    pub targets_distance: [f32; 3],
     pub targets_y: f32,
     pub lane_spacing: f32,
     /// Keep only the selected target in the arena; park the other two high above it, out
@@ -474,7 +479,8 @@ pub struct TrainingConfig {
 impl Default for TrainingConfig {
     fn default() -> Self {
         Self { hit_detection: crate::ballistics::HitDetectionMode::Swept, hit_debug: false,
-            damage_per_hit: 10.0, enabled: false, observer: [-11.0, 0.01, 0.0], targets_x: -5.0,
+            damage_per_hit: 10.0, enabled: false, observer: [-11.0, 0.01, 0.0],
+            targets_distance: [3.0, 3.0, 3.0],
             targets_y: 0.0, lane_spacing: 2.0, solo_target: true,
             translation_amplitude: 0.5,
             translation_period: 4.0, rotation_speed: 2.0 }

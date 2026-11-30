@@ -38,6 +38,25 @@ constexpr double kInitialPositionVariance = 0.10 * 0.10;  // m^2
 constexpr double kInitialVelocityVariance = 1.0 * 1.0;    // (m/s)^2
 constexpr double kInitialAccelerationVariance = 3.0 * 3.0;  // (m/s^2)^2
 
+// --- 整车滤波器参数（旋转靶）---
+constexpr int kPlateCount = 4;                        // 哨兵/步兵 4 块板，90° 间隔
+constexpr double kPlateRadiusPrior = 0.21;            // m，训练哨兵装甲半径（D004 测量）
+constexpr double kVehicleYawMeasSigma = 0.03;         // rad，PnP 板朝向噪声约 1.7°
+constexpr double kVehicleYawMeasVariance =
+    kVehicleYawMeasSigma * kVehicleYawMeasSigma;
+constexpr double kVehicleSlotGate = 0.7;              // rad，槽位匹配最大角误差
+constexpr double kVehicleMahalanobisGate = 13.3;      // 卡方(4, 99%)，硬门控
+constexpr double kVehicleInitYawDelta = 0.5;          // rad，两帧同板判定的最大朝向差
+constexpr double kVehicleMaxRejections = 15;          // 连续拒观测超限 → 重新初始化
+constexpr double kVehicleActiveOmega = 0.8;           // rad/s，|omega| 超过才算旋转靶
+constexpr double kVehicleActiveUpdates = 10;          // 初始化后至少成功更新次数
+constexpr double kVehicleActiveOmegaVar = 0.1 * 0.1;  // omega 方差低于它才输出（收敛门）
+constexpr double kVehicleCenterPosNoise = 1e-4;       // m^2/s，车心位置过程噪声密度
+constexpr double kVehicleCenterVelNoise = 0.05;       // (m/s)^2/s，车心速度过程噪声密度
+constexpr double kVehicleRadiusNoise = 1e-6;          // m^2/s，半径过程噪声密度
+constexpr double kVehicleThetaNoise = 1e-6;           // rad^2/s，theta 过程噪声密度
+constexpr double kVehicleOmegaNoise = 1e-3;           // (rad/s)^2/s，omega 过程噪声密度
+
 constexpr bool kDebugPrint = true;
 
 // 讲义的云台系（x 前、y 左、z 上） -> 仿真器模型系（+x 右、+y 上、-z 前）。
@@ -97,6 +116,7 @@ struct Observation {
   std::array<cv::Point2f, 4> corners{};
   double reprojection_error = 0.0;   // px
   double area = 0.0;                 // px^2，用于第一帧选最大目标
+  double world_yaw = 0.0;            // 板外法线的水平朝向角，rad，指向相机一侧
 };
 
 // PnP + 相机 -> 云台 -> 模型 -> map -> 世界系。返回 nullopt 表示这块板不可用。
@@ -161,6 +181,21 @@ std::optional<Observation> observe_armor(const Armor& armor,
   if (!observation.p_world.allFinite()) return std::nullopt;
   const double range = observation.p_world.norm();
   if (range < 0.3 || range > kMaxTargetRange) return std::nullopt;
+
+  // 板外法线的水平朝向角（世界系），整车滤波器用它区分"哪块板"。
+  // PnP 物体系 +z 是板法线；可见板的外法线必然指向相机一侧，否则取反。
+  cv::Mat rotation;
+  cv::Rodrigues(rvec, rotation);
+  Eigen::Vector3d normal_camera(rotation.at<double>(0, 2),
+                                rotation.at<double>(1, 2),
+                                rotation.at<double>(2, 2));
+  if (normal_camera.dot(-p_cam) < 0.0) normal_camera = -normal_camera;
+  const Eigen::Vector3d normal_gimbal =
+      calibration.camera_to_gimbal * normal_camera;
+  const Eigen::Vector3d normal_model = gimbal_to_model() * normal_gimbal;
+  const Eigen::Vector3d normal_map = q * normal_model;
+  const Eigen::Vector3d normal_world = map_to_world() * normal_map;
+  observation.world_yaw = std::atan2(normal_world.y(), normal_world.x());
 
   return observation;
 }
@@ -278,6 +313,177 @@ void initialize_filter(TrackingState& state, const Eigen::Vector3d& position,
   state.last_update = timestamp;
 }
 
+// ---------------- 整车滤波器（旋转靶） ----------------
+//
+// 模型（tup 式，见 docs/lesson05_auto_aim_open_source_analysis.md §6.4）：
+//   板 i 的世界位置  p_i = c + r * u(theta + i * 2π/N)，u(φ) = (cos φ, sin φ, 0)
+//   板 i 的朝向角    θ_i = theta + i * 2π/N（外法线水平方向）
+// 测量 z = [p_x, p_y, p_z, θ_plate]，θ_plate 由 PnP rvec + imu_q 给出。
+// 换板只改变槽位 i，状态 theta/omega/车心连续，不需要重置。
+double wrap_pi(double angle) { return std::remainder(angle, 2.0 * kPi); }
+
+// 板朝向角在水平面的单位向量（板外法线方向，也即车心指向板的方向）。
+Eigen::Vector3d plate_direction(double phi) {
+  return Eigen::Vector3d(std::cos(phi), std::sin(phi), 0.0);
+}
+
+Eigen::Matrix<double, 9, 9> vehicle_transition(double dt) {
+  Eigen::Matrix<double, 9, 9> f = Eigen::Matrix<double, 9, 9>::Identity();
+  f.block<3, 3>(0, 3) = dt * Eigen::Matrix3d::Identity();
+  f(7, 8) = dt;
+  return f;
+}
+
+Eigen::Matrix<double, 9, 9> vehicle_process_noise(double dt) {
+  Eigen::Matrix<double, 9, 9> q = Eigen::Matrix<double, 9, 9>::Zero();
+  q(0, 0) = q(1, 1) = q(2, 2) = kVehicleCenterPosNoise * dt;
+  q(3, 3) = q(4, 4) = q(5, 5) = kVehicleCenterVelNoise * dt;
+  q(6, 6) = kVehicleRadiusNoise * dt;
+  q(7, 7) = kVehicleThetaNoise * dt;
+  q(8, 8) = kVehicleOmegaNoise * dt;
+  return q;
+}
+
+void vehicle_predict(VehicleFilter& vehicle, double dt) {
+  const Eigen::Matrix<double, 9, 9> f = vehicle_transition(dt);
+  vehicle.x = f * vehicle.x;
+  vehicle.P = f * vehicle.P * f.transpose() + vehicle_process_noise(dt);
+}
+
+// 槽位匹配 + EKF 更新。返回 false 表示该观测被拒（换板噪声/坏 PnP/发散）。
+bool vehicle_update(VehicleFilter& vehicle, const Observation& observation,
+                    TimePoint timestamp) {
+  const double theta = vehicle.x(7);
+  // 离观测朝向最近的槽位：i* = round(wrap(θ_obs - θ) * N / 2π)
+  const int slot = static_cast<int>(std::lround(
+      wrap_pi(observation.world_yaw - theta) * kPlateCount / (2.0 * kPi)));
+  const double phi = theta + slot * 2.0 * kPi / kPlateCount;
+  const double residual_yaw = wrap_pi(observation.world_yaw - phi);
+  if (std::abs(residual_yaw) > kVehicleSlotGate) return false;
+
+  const Eigen::Vector3d u = plate_direction(phi);
+  const Eigen::Vector3d u_prime(-std::sin(phi), std::cos(phi), 0.0);
+  const Eigen::Vector3d predicted =
+      vehicle.x.head<3>() + vehicle.x(6) * u;
+
+  // 测量雅可比：h = [c + r*u(φ); φ]
+  Eigen::Matrix<double, 4, 9> h = Eigen::Matrix<double, 4, 9>::Zero();
+  h.block<3, 3>(0, 0).setIdentity();
+  h.block<3, 1>(0, 6) = u;
+  h.block<3, 1>(0, 7) = vehicle.x(6) * u_prime;
+  h(3, 7) = 1.0;
+
+  Eigen::Matrix4d r = Eigen::Matrix4d::Zero();
+  r(0, 0) = r(1, 1) = r(2, 2) = kMeasurementVariance;
+  r(3, 3) = kVehicleYawMeasVariance;
+
+  const Eigen::Matrix4d s = h * vehicle.P * h.transpose() + r;
+  const Eigen::Matrix4d s_inv = s.inverse();
+  if (!s_inv.allFinite()) return false;
+
+  Eigen::Vector4d innovation;
+  innovation.head<3>() = observation.p_world - predicted;
+  innovation(3) = residual_yaw;
+
+  // 马氏硬门控：挡住换板瞬间的坏 PnP（边缘朝向的板朝向/位置都不可靠）。
+  const double d2 = innovation.transpose() * s_inv * innovation;
+  if (!std::isfinite(d2) || d2 > kVehicleMahalanobisGate) return false;
+
+  const Eigen::Matrix<double, 9, 4> k =
+      vehicle.P * h.transpose() * s_inv;
+  vehicle.x += k * innovation;
+  vehicle.P =
+      (Eigen::Matrix<double, 9, 9>::Identity() - k * h) * vehicle.P;
+  ++vehicle.updates;
+  vehicle.rejections = 0;
+  vehicle.last_update = timestamp;
+  vehicle.last_plate = observation.p_world;
+  return true;
+}
+
+// 每个观测都喂给整车滤波器：先预测到当前时刻，再槽位匹配 + 更新。
+void vehicle_observe(VehicleFilter& vehicle, const Observation& observation,
+                     TimePoint timestamp) {
+  if (vehicle.initialized) {
+    const double dt = std::clamp(
+        seconds_between(timestamp, vehicle.last_update), 0.0, kMaxDt);
+    if (dt > 0.0) vehicle_predict(vehicle, dt);
+    if (!vehicle_update(vehicle, observation, timestamp)) {
+      ++vehicle.rejections;
+      // 换靶后旧状态永远对不上新目标：连续拒观测超限就重新初始化。
+      if (vehicle.rejections > kVehicleMaxRejections) vehicle.reset();
+    }
+    return;
+  }
+
+  // 初始化：同一块板的两帧 → omega ≈ Δθ/Δt，车心 = p - r0*u(θ)。
+  if (!vehicle.has_last_obs) {
+    vehicle.has_last_obs = true;
+    vehicle.last_obs_yaw = observation.world_yaw;
+    vehicle.last_obs_time = timestamp;
+    return;
+  }
+  const double dt = seconds_between(timestamp, vehicle.last_obs_time);
+  if (!(dt > 0.0) || dt > kMaxDt) {
+    vehicle.last_obs_yaw = observation.world_yaw;
+    vehicle.last_obs_time = timestamp;
+    return;
+  }
+  if (std::abs(wrap_pi(observation.world_yaw - vehicle.last_obs_yaw)) >
+      kVehicleInitYawDelta) {
+    // 两帧之间换了板：把当前观测当作新的第一帧，等下一帧同板再初始化。
+    vehicle.last_obs_yaw = observation.world_yaw;
+    vehicle.last_obs_time = timestamp;
+    return;
+  }
+  const double omega0 =
+      wrap_pi(observation.world_yaw - vehicle.last_obs_yaw) / dt;
+  const double theta0 = observation.world_yaw;
+  const Eigen::Vector3d u0 = plate_direction(theta0);
+  vehicle.x << observation.p_world - kPlateRadiusPrior * u0, 0.0, 0.0, 0.0,
+      kPlateRadiusPrior, theta0, omega0;
+  vehicle.P.setZero();
+  vehicle.P(0, 0) = vehicle.P(1, 1) = vehicle.P(2, 2) = 0.3 * 0.3;
+  vehicle.P(3, 3) = vehicle.P(4, 4) = vehicle.P(5, 5) = 1.0 * 1.0;
+  vehicle.P(6, 6) = 0.1 * 0.1;
+  vehicle.P(7, 7) = 0.05 * 0.05;
+  vehicle.P(8, 8) = 0.5 * 0.5;
+  vehicle.initialized = true;
+  vehicle.updates = 0;
+  vehicle.rejections = 0;
+  vehicle.last_update = timestamp;
+  vehicle.last_plate = observation.p_world;
+  vehicle.has_last_obs = false;
+}
+
+// 整车模型是否成熟到可以接管输出：
+//   已初始化、最近仍被更新、|omega| 明显是旋转靶、omega 方差已收敛。
+bool vehicle_active(const VehicleFilter& vehicle, TimePoint timestamp) {
+  return vehicle.initialized && vehicle.updates >= kVehicleActiveUpdates &&
+         std::abs(vehicle.x(8)) >= kVehicleActiveOmega &&
+         vehicle.P(8, 8) < kVehicleActiveOmegaVar &&
+         seconds_between(timestamp, vehicle.last_update) <= kLostTimeout;
+}
+
+std::optional<Target> vehicle_target(const VehicleFilter& vehicle,
+                                     TimePoint timestamp) {
+  if (!vehicle_active(vehicle, timestamp)) return std::nullopt;
+  Target target;
+  target.has_vehicle = true;
+  // position 只作第五讲的初始猜测（迭代里会被整车预测覆盖）；
+  // velocity/acceleration 用整车中心量，避免触发尖峰门控。
+  target.position = vehicle.last_plate;
+  target.velocity = vehicle.x.segment<3>(3);
+  target.acceleration.setZero();
+  target.center = vehicle.x.head<3>();
+  target.center_velocity = vehicle.x.segment<3>(3);
+  target.yaw = vehicle.x(7);
+  target.omega = vehicle.x(8);
+  target.radius = vehicle.x(6);
+  target.plate_count = kPlateCount;
+  return target;
+}
+
 // 数据关联：有历史就选“离预测位置最近”的候选，第一帧选面积最大的。
 std::optional<Observation> choose_observation(
     const std::vector<Observation>& observations, const TrackingState& state,
@@ -359,6 +565,25 @@ void mark_missed(TrackingState& state, TimePoint timestamp) {
   }
 }
 
+// 短暂丢检（单帧/几帧）时不立刻断输出：把滤波器状态外推到当前时刻继续
+// 输出目标。第五讲的连续帧门控不会被打断，FIRE 占空比因此提高；
+// 超过 kLostTimeout 后 mark_missed 已重置滤波器，这里返回 nullopt。
+std::optional<Target> hold_target(TrackingState& state, TimePoint timestamp) {
+  if (!state.initialized || !state.has_last_seen) return std::nullopt;
+  if (seconds_between(timestamp, state.last_seen) > kLostTimeout) {
+    return std::nullopt;
+  }
+  const double dt =
+      std::clamp(seconds_between(timestamp, state.last_update), 0.0, kMaxDt);
+  if (dt > 0.0) kalman_predict(state, dt);
+  state.last_update = timestamp;
+  Target target;
+  target.position = state.x.head<3>();
+  target.velocity = state.x.segment<3>(3);
+  target.acceleration = state.x.segment<3>(6);
+  return target;
+}
+
 void print_debug(const std::vector<Armor>& armors,
                  const std::vector<Observation>& observations,
                  const Observation& selected, const Target& target,
@@ -387,6 +612,24 @@ void print_debug(const std::vector<Armor>& armors,
     std::cout << "(" << corner.x << "," << corner.y << ")";
   }
   std::cout << '\n';
+}
+
+void print_vehicle_debug(const VehicleFilter& vehicle) {
+  static int counter = 0;
+  if (++counter % 30 != 0) return;
+  std::cout << std::fixed << std::setprecision(3)
+            << "[lesson04-vehicle] center=(" << vehicle.x(0) << ", "
+            << vehicle.x(1) << ", " << vehicle.x(2) << ")"
+            << " vc=(" << vehicle.x(3) << ", " << vehicle.x(4) << ", "
+            << vehicle.x(5) << ")"
+            << " r=" << vehicle.x(6)
+            << " theta=" << vehicle.x(7) * 180.0 / kPi << "deg"
+            << " omega=" << vehicle.x(8) << "rad/s"
+            << " omega_sigma=" << std::sqrt(vehicle.P(8, 8)) << "rad/s"
+            << " updates=" << vehicle.updates
+            << " last_plate=(" << vehicle.last_plate.x() << ", "
+            << vehicle.last_plate.y() << ", " << vehicle.last_plate.z() << ")"
+            << '\n';
 }
 
 }  // namespace
@@ -433,9 +676,16 @@ std::optional<Target> lesson04_tracking(
     }
   }
 
+  // 1.5 整车滤波器：和单板 CA 并行运行，每个观测做槽位匹配 + 更新。
+  //     旋转靶时它接管输出；静止/平移靶时 |omega| 小，永远不激活。
+  for (const Observation& observation : observations) {
+    vehicle_observe(state.vehicle, observation, timestamp);
+  }
+
   if (observations.empty()) {
     mark_missed(state, timestamp);
-    return std::nullopt;
+    if (auto vt = vehicle_target(state.vehicle, timestamp)) return vt;
+    return hold_target(state, timestamp);
   }
 
   // 2. 数据关联：用上一帧位置/速度预测当前位置，选最近的候选。
@@ -448,7 +698,8 @@ std::optional<Target> lesson04_tracking(
       choose_observation(observations, state, prediction_dt);
   if (!selected) {
     mark_missed(state, timestamp);
-    return std::nullopt;
+    if (auto vt = vehicle_target(state.vehicle, timestamp)) return vt;
+    return hold_target(state, timestamp);
   }
   const Observation& observation = *selected;
   state.has_reprojection_error = true;
@@ -524,6 +775,13 @@ std::optional<Target> lesson04_tracking(
   target.position = state.x.head<3>();
   target.velocity = state.x.segment<3>(3);
   target.acceleration = state.x.segment<3>(6);
+
+  // 4.5 整车模型接管：旋转靶时输出整车状态（含选板所需 yaw/omega/半径），
+  //     跳过单板 CA 的可视化预测（换板期间单板预测框是垃圾）。
+  if (auto vt = vehicle_target(state.vehicle, timestamp)) {
+    if (kDebugPrint) print_vehicle_debug(state.vehicle);
+    return vt;
+  }
 
   // 5. n ms 预测：p_pred = p_now + v * n，必须在世界系做。
   // n 默认 250 ms，由 TrackingState::prediction_horizon 提供，可运行时修改。
