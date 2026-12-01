@@ -13,38 +13,27 @@
 #include <iostream>
 
 namespace training {
-// 第五讲：弹道解算
+// 第五讲：弹道解算。
 //
-// 输入格式：
-//   target       : const Target&；position 单位 m，velocity 单位 m/s，二者均采用
-//                  第四讲规定的 x 向前、y 向左、z 向上坐标系。
-//   timestamp    : TimePoint，target 对应的图像时刻，用于计算预测时间。
-//   bullet_speed : double，弹丸初速度，单位 m/s，必须为有限正数。
-// 输出格式：
-//   Command：
-//   - control : true 表示请求云台跟随；无法产生安全解时必须为 false；
-//   - shoot   : true 表示请求发射，最终仍受 IO 层 allow_fire 和有效性门控；
-//   - yaw     : 世界/IMU 参考系下的绝对偏航角，单位 rad；
-//   - pitch   : 世界/IMU 参考系下的绝对俯仰角，单位 rad。
-// 验收：仿真器完成静止靶、平移靶任务。
+// 输入：target（第四讲输出）、timestamp（图像时刻）、bullet_speed（m/s）。
+// 输出：Command——control 表示请求云台跟随（无法产生安全解时为 false）；
+// shoot 表示请求发射（IO 层仍做最终门控）；yaw/pitch 为世界/IMU 参考系
+// 下的绝对角（rad）。
 
 namespace {
-// 25° 是云台安装仰角：枪口实际仰角 = Command.pitch + 25°。
+// 云台安装仰角 25°：枪口实际仰角 = Command.pitch + 25°。
 constexpr double kMountPitch = 25.0 * kPi / 180.0;  // rad
 
-// 仿真器云台 YXZ 欧拉角的零位朝向是模型 -Z，对应讲义世界系的 +y（左侧 90°）。
-// 讲义世界系的 yaw 从云台初始朝向（世界 +x）量起，所以命令角要减去 90°。
-// 验证：静止靶 bearing≈0°，启动时 VisionRecvData.yaw≈-90°，两者一致。
+// 云台零位朝向模型 -Z（世界系 +y），命令角需减去 90°。
 constexpr double kYawFrameOffset = -kPi / 2.0;  // rad
 
-// 仿真器的真空抛物线：没有气动阻力。
+// 真空抛物线弹道（无气动阻力）。
 constexpr double kGravity = 9.81;  // m/s^2
 
-// 仿真器射速会在 6.0~6.5 发/秒之间波动；0.07 是 88% 那一轮的设置，
-// 0.09 实测没有变好（端点过冲反而更明显），回退到 0.07。
+// 管道延迟估计（仿真实测调定）。
 constexpr double kExtraLeadTime = 0.07;  // s
 
-// 阶段四门控。
+// 门控阈值。
 constexpr double kMinRange = 0.3;        // m
 constexpr double kMaxRange = 15.0;       // m
 constexpr double kMaxPitch = 0.785;      // rad，云台 ±45°
@@ -52,33 +41,25 @@ constexpr double kMaxTrackSpeed = 1.2;   // m/s，训练场景目标速度上限
 constexpr double kMaxTrackAccel = 3.0;   // m/s^2，加速度异常时认为跟踪不可信
 constexpr int kFireStableFrames = 3;     // 连续有效帧后才允许开火
 
-// ---------------- 第十轮：射击状态与观测状态分离 ----------------
-// 开火不要求每帧都有新检测：模型可信、预测命中条件有效即可连续输出
-// 射击请求。RM 路径的额外门控：
-//   kMaxFireAimSigma = 0.05 m：命中点预测不确定度上限（板高 60 mm，
-//     ±30 mm 命中容差，1σ 门留裕量）；
-//   云台对准门：云台还在大幅运动（接管切换/甩飞恢复）时不开火，
-//   允许误差按"跟踪滞后 ≈ 指令速率 × 云台伺服滞后"估算
-//   （0.5 rad/s × 0.15 s ≈ 0.075 rad < 0.10 rad）。
+// ---------------- 射击门控（RM 路径）----------------
+// 射击与观测状态分离：模型可信且预测命中条件有效即可连续开火。
+//   kMaxFireAimSigma：命中点预测不确定度上限（板高 60 mm，1σ 留裕量）；
+//   云台对准门：云台大幅运动（接管切换/恢复）时不开火，误差阈值按
+//   跟踪滞后 ≈ 指令速率 × 伺服滞后估算。
 constexpr double kMaxFireAimSigma = 0.05;                 // m
 constexpr double kFireGimbalYawTol = 0.10;                // rad
 constexpr double kFireGimbalPitchTol = 0.06;              // rad
 
-// 静止目标的命令死区：PnP 位置有毫米级噪声，经过 yaw 后是 0.0x 度；
-// 仿真器云台的命令死区只有 0.05°，所以偶尔会跟一下。目标确实静止时
-// 保持上一帧命令，只有变化超过下面阈值才更新。
+// 静止目标命令死区：抑制 PnP 噪声造成的 0.0x 度抖动，目标静止时保持
+// 上一帧命令。
 constexpr double kStaticSpeed = 0.05;    // m/s
 constexpr double kStaticAccel = 0.3;     // m/s^2
 constexpr double kStaticYawDeadband = 0.10 * kPi / 180.0;    // rad
 constexpr double kStaticPitchDeadband = 0.08 * kPi / 180.0;  // rad
 
-// ---------------- 第八轮：抽动事件日志 ----------------
-// 环形缓冲 64 帧，记录控制链路的 8 层数据；相邻帧"发送指令"|Δyaw| 或
-// |Δpitch| > kTwitchThreshold（3°，正常指令速率 ≤0.5rad/s×33ms≈0.016rad，
-// 3° ≈ 3 倍裕量）时，把触发前后各 20 帧导出到 /tmp/hnurm_diag/event_*.csv。
-// 每帧字段：t_s, fresh, trust, lambda, rm_valid, rm_residual, rm_omega,
-// rm_theta, aim_ca(3), aim_rm(3), aim_fused(3), pre_yaw, pre_pitch,
-// post_yaw, post_pitch, gim_yaw, gim_pitch。
+// ---------------- 抽动事件日志 ----------------
+// 环形缓冲 64 帧；相邻帧发送指令 |Δyaw| 或 |Δpitch| > kTwitchThreshold
+// 时把触发前后各 20 帧导出到 /tmp/hnurm_diag/event_*.csv。
 constexpr double kTwitchThreshold = 3.0 * kPi / 180.0;  // rad
 constexpr double kTwitchCooldown = 1.0;                 // s，两次导出最小间隔
 
@@ -180,16 +161,14 @@ TwitchEventLog& twitch_log() {
 Command lesson05_aiming(const Target& target, TimePoint timestamp,
                         double bullet_speed, double gimbal_yaw_rad,
                         double gimbal_pitch_rad) {
-  // 连续有效帧：目标丢失/时间跳变后重新计数，避免刚锁定或刚换靶就开火。
+  // 连续有效帧计数：目标丢失/时间跳变后重新计数。
   static int stable_frames = 0;
   static TimePoint last_call{};
   static bool has_last_command = false;
   static double last_yaw = 0.0;
   static double last_pitch = 0.0;
-  // 软失败：当帧不给云台/开火指令，但**不**打断 stable_frames 连续计数。
-  // 门控失败大多是单帧尖峰（距离/俯仰/速度边界），下一帧就会恢复；
-  // 重置计数会让每个尖峰都再禁射 3 帧，实测平移靶因此少发约 1/4 的弹。
-  // 真正的"重新锁定"由第四讲丢失重置 + 下面的 continuous 判定负责。
+  // 软失败：当帧不给指令但不打断 stable_frames——门控失败多为单帧尖峰，
+  // 下一帧即恢复；重置计数会让每个尖峰再禁射 3 帧。
   const auto fail = []() {
     has_last_command = false;
     return Command{};
@@ -217,21 +196,20 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     has_last_command = false;
   }
 
-  // 第四讲的 Target 相对云台原点；子弹从枪口发射。枪口在云台系里约
-  // 前 1.1 cm、上 11.0 cm。这里先用世界系常量近似，不做旋转修正。
+  // Target 相对云台原点；枪口偏移用世界系常量近似。
   const Eigen::Vector3d muzzle_offset(0.011, 0.0, 0.110);
   const Eigen::Vector3d p_muzzle = target.position - muzzle_offset;
   const Eigen::Vector3d v_target = target.velocity;
   const Eigen::Vector3d a_target = target.acceleration;
 
-  // 2. 距离门控（先用枪口到当前目标的水平距离粗筛）。
+  // 2. 距离门控（枪口到目标的水平距离粗筛）。
   const double d0 = std::hypot(p_muzzle.x(), p_muzzle.y());
   if (d0 < kMinRange || d0 > kMaxRange) return fail();
 
-  // 3. 阶段三：目标在“图像年龄 + 管道延迟 + 弹丸飞行时间”内继续运动。
+  // 3. 目标在“图像年龄 + 管道延迟 + 弹丸飞行时间”内继续运动。
   //    线性模式（静止/平移）：p + v·T + ½a·T²，3 次定点迭代
   //    （收敛因子 ≈ |v|/v₀ ≪ 1），每次从原始 p_muzzle 重算避免 v·t 重复累加。
-  //    整车模式（第三轮）：弹道与旋转运动联立解算（hit_solver.hpp），
+  //    整车模式：弹道与旋转运动联立解算（hit_solver.hpp），
   //    直接解不动点 t* = g(P_target(t*), v₀)，一次给出命中点与仰角；
   //    预测时刻 = 图像时刻 + age + kExtraLeadTime + t_flight = 弹丸实际抵达时刻，
   //    固定提前量只作管道延迟估计，不与飞行时间混用。
@@ -239,8 +217,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
                             std::isfinite(target.yaw) &&
                             std::isfinite(target.omega) &&
                             std::isfinite(target.radius) && target.radius > 0.0;
-  // 3a. 线性（CA）命中点：p + v·T + ½a·T²，3 次定点迭代（收敛因子 |v|/v₀ ≪ 1）。
-  //     静止/平移靶的完整原有路径。
+  // 3a. 线性（CA）命中点：p + v·T + ½a·T²，3 次定点迭代。
   double t_flight = p_muzzle.norm() / bullet_speed;
   double lead_time = 0.0;
   Eigen::Vector3d aim_ca = p_muzzle;
@@ -262,15 +239,11 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     // 用最终的 t_flight 把线性命中点对齐一次。
     aim_ca = predict_aim(age + t_flight + kExtraLeadTime);
   }
-  // 3b. 旋转模型（RM）命中点：弹道与旋转运动联立解算（hit_solver）。
-  //     第十轮：解算内按统一车辆相位（θ+ω·Δt+½α·Δt²）逐板评估命中时刻
-  //     位置/法线/射线-板面交点/入射角，选"实际可命中"的最正对板；
-  //     同时输出命中点不确定度 aim_sigma（射击门控用）。
+  // 3b. 旋转模型（RM）命中点：hit_solver 逐板评估命中时刻位置/法线/
+  //     交点/入射角，选实际可命中的最正对板，并输出不确定度 aim_sigma。
   Eigen::Vector3d aim_rm = aim_ca;
   hit_solver::Result solved;
-  // 命中板身份锁定（第十一轮）：跨帧持久；相邻帧不得在两个都可命中的
-  // 板之间无理由横跳，切换必须有明确几何依据（锁定板不可命中或候选板
-  // 连续多帧明显更优）。
+  // 命中板身份锁定（跨帧持久）：防止相邻帧在可命中板之间无理由横跳。
   static hit_solver::PlateLock rm_plate_lock;
   if (vehicle_mode) {
     hit_solver::Input solve_in;
@@ -291,12 +264,9 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     solved = hit_solver::solve(solve_in, &rm_plate_lock);
     if (solved.ok) aim_rm = solved.aim_point;
   }
-  // 3c. 输出选择（第九/十轮）：不再对可能属于不同板的命中点做三维融合
-  //     （融合会产生不存在的虚拟瞄准点）。λ 仍连续爬升/衰减作为证据度量，
-  //     但输出是单模型真实板命中点：λ≥0.7 切入 RM、<0.3 切回 CA（迟滞防抖），
-  //     切换由输出限速器在控制层平滑。第十轮：接管证据以"统一车辆模型的
-  //     预测能力"为主（rm_valid + rm_predict_ok + 几何稳定 + CA/RM 一致），
-  //     不再要求逐帧新观测；从零重新接管仍需真实观测锚定。
+  // 3c. 输出选择：禁止把可能属于不同板的命中点做三维融合——λ 连续
+  //     爬升/衰减作为证据度量，输出为单模型真实板命中点（λ≥0.7 切入
+  //     RM、<0.3 切回 CA，迟滞防抖），切换由限速器在控制层平滑。
   static takeover::Blender blender;
   const double ca_rm_dist =
       vehicle_mode && solved.ok ? (aim_rm - aim_ca).norm() : 0.0;
@@ -307,9 +277,8 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   rm_engaged = vehicle_mode &&
                ((rm_engaged && lambda >= 0.3) || (!rm_engaged && lambda >= 0.7));
   Eigen::Vector3d p_aim = aim_ca;
-  // 第十轮：RM 接管时，俯仰角/飞行时间必须用 RM 弹道解算的同一结果——
-  // 旧版用 CA 路径迭代出的 t_flight 配 RM 命中点，弹道俯仰不一致，
-  // 旋转靶在垂直方向系统性偏弹。
+  // RM 接管时俯仰角/飞行时间必须用同一解算结果（混用 CA 的 t_flight
+  // 会使旋转靶垂直方向系统性偏弹）。
   if (rm_engaged && solved.ok) {
     p_aim = aim_rm;
     t_flight = solved.t_flight;
@@ -321,7 +290,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
                          : std::atan2(z + 0.5 * kGravity * t_flight * t_flight, d);
   lead_time = age + t_flight + kExtraLeadTime;
 
-  // 4. 可达性与距离门控：判别式 < 0 表示这个弹速够不到。
+  // 4. 可达性与距离门控：判别式 < 0 表示弹速够不到。
   const double v2 = bullet_speed * bullet_speed;
   const double discriminant =
       v2 * v2 - kGravity * (kGravity * d * d + 2.0 * z * v2);
@@ -339,7 +308,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   }
   if (std::abs(command.pitch) > kMaxPitch) return fail();
 
-  // 6. 速度/加速度尖峰门控：挡住跟踪器的坏状态。
+  // 6. 速度/加速度尖峰门控：挡住跟踪器坏状态。
   if (v_target.norm() > kMaxTrackSpeed) return fail();
   if (a_target.norm() > kMaxTrackAccel) return fail();
 
@@ -357,11 +326,9 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     has_last_command = true;
   }
 
-  // 8. 最终指令限速（第六轮建立）：任何模型切换/预测跳变不得产生瞬时大幅转向。
-  //    RM 接管时锚定实际云台反馈角（第十轮，防限速器内部状态与云台实际
-  //    位置脱节造成追摆）；CA/静止/平移路径保持第九轮行为（上一帧限幅
-  //    输出锚定）——反馈锚定会改变平移路径的命令动态，实测平移 DPS 回退，
-  //    故非 RM 路径不启用（用户要求回退平移路径到 DPS≈80 阶段）。
+  // 8. 最终指令限速：任何模型切换/预测跳变不得产生瞬时大幅转向。
+  //    RM 接管时锚定云台反馈角（防限速器状态与云台实际位置脱节）；
+  //    CA 路径保持上一帧限幅输出锚定。
   static double limit_last_yaw = 0.0;
   static double limit_last_pitch = 0.0;
   const bool limiter_feedback =
@@ -387,17 +354,14 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
 
   command.control = true;
   const bool stable = (++stable_frames >= kFireStableFrames);
-  // 射击状态与观测状态分离（第十轮）只在 RM 接管路径启用：RM 路径允许
-  // 模型可信时无检测帧连续开火，同时按命中条件（可命中性/不确定度/预测
-  // 有效期）与云台对准门控。CA（静止/平移）路径保持第九轮行为
-  // （shoot = stable 连续帧门）——第十轮的云台对准门会切掉平移靶高速段
-  // 的射击，实测平移 DPS 回退，故不在 CA 路径启用。
+  // 射击与观测状态分离只在 RM 路径启用（模型可信时无检测帧连续开火，
+  // 并按命中条件/对准门控）；CA 路径保持 shoot = stable 连续帧门。
   bool shoot = stable;
   if (rm_engaged) {
     shoot = shoot && solved.ok && solved.feasible &&
             solved.aim_sigma <= kMaxFireAimSigma &&
             target.rm_predict_ok;
-    // 云台对准门：云台尚未接近目标时不开火（接管切换/大幅机动期间）。
+    // 云台对准门：云台尚未接近目标时不开火。
     if (shoot && std::isfinite(gimbal_yaw_rad) &&
         std::isfinite(gimbal_pitch_rad)) {
       const double gim_err_yaw =
@@ -409,7 +373,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   }
   command.shoot = shoot;
 
-  // 8.5 抽动事件记录（第八轮）：限速后逐帧入环，触发时导出前后各 20 帧。
+  // 8.5 抽动事件记录：限速后逐帧入环，触发时导出前后各 20 帧。
   {
     TwitchEventLog::Frame fr;
     fr.t_s = twitch_log().t_of(timestamp);

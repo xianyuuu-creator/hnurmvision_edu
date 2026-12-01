@@ -24,8 +24,7 @@ struct SensorData {
   TimePoint timestamp{};
   Eigen::Quaterniond imu_q = Eigen::Quaterniond::Identity();
   double bullet_speed = 0;  // m/s
-  // 第八轮诊断：与图像时刻匹配的云台自身角度（接口约定，rad，与命令同参考系），
-  // 用于指令层与执行层的对比（事件触发日志的第 8 层）。
+  // 与图像时刻匹配的云台自身角度（rad，与命令同参考系）。
   double gimbal_yaw_rad = 0;
   double gimbal_pitch_rad = 0;
 };
@@ -44,23 +43,18 @@ struct Target {
   Eigen::Vector3d velocity = Eigen::Vector3d::Zero();  // m/s，同一坐标系
   Eigen::Vector3d acceleration = Eigen::Vector3d::Zero();  // m/s^2，同一坐标系
 
-  // 本帧输出是否来自"新观测"（CA 选中观测更新 / 整车关联更新），
-  // 而非丢失后的外推保持。恢复状态机只把新观测对应的指向记作搜索锚点，
-  // 防止被污染的预测结果覆盖可信锚点。
+  // 本帧输出是否来自新观测（而非丢失后的外推保持）；恢复状态机只把
+  // 新观测对应的指向记作搜索锚点。
   bool fresh_observation = false;
 
-  // --- 整车状态（第四讲旋转靶输出，第五讲按转速二选一）---
-  // 单装甲板线性模型无法表达"车体绕中心旋转 + 换板"，旋转靶时第四讲
-  // 输出整车状态；第五讲看到 has_vehicle 且 |omega| 足够大时改用整车预测：
-  //   预测时刻板朝向 yaw_pred = yaw + omega * t_total；
-  //   选命中时刻最正对枪口的那块板 i*；
-  //   p_armor = center + center_velocity * t_total + radius * u(yaw_pred + i* * 2π/N)。
+  // --- 整车状态（旋转靶输出，第五讲按模型选择使用）---
+  // 板 i 位置 = center + center_velocity·t + radius·u(yaw + ω·t + i·2π/N)。
   bool has_vehicle = false;
-  // 旋转几何模型（RotationModel）的有效性与拟合残差：第六轮融合接管的证据输入。
+  // 旋转几何模型的有效性与拟合残差（接管证据输入）。
   bool rm_valid = false;
   double rm_residual = 0.0;  // m
-  // 第十轮：统一车辆相位模型的接管证据与不确定度（射击门控用）。
-  // rm_predict_ok：模型此刻仍可做有界预测（valid + 不确定度决定的有效期）。
+  // 统一车辆相位模型的接管证据与不确定度（射击门控用）。
+  // rm_predict_ok：模型此刻仍可做有界预测。
   bool rm_predict_ok = false;
   double rm_alpha = 0.0;         // rad/s²，统一相位角加速度
   double rm_omega_sigma = 0.0;   // rad/s，σ_ω
@@ -74,7 +68,7 @@ struct Target {
   double yaw = 0.0;      // 车体 yaw（rad，槽位 0 的参考角，世界系水平面）
   double omega = 0.0;    // 车体 yaw 角速度，rad/s（绕世界系 z 轴）
   double radius = 0.0;   // 装甲板到车心的水平半径，m
-  int plate_count = 4;   // 装甲板数（哨兵/步兵均为 4 块，90° 间隔）
+  int plate_count = 4;   // 装甲板数（4 块，90° 间隔）
 };
 
 // 第五讲输出：绝对角使用 rad，IO 边界统一转换单位和方向。

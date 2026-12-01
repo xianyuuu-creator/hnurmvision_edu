@@ -33,8 +33,8 @@ constexpr double kLostTimeout = 0.2;         // s，无观测超过它彻底重�
 constexpr double kReprojectionLimit = 2.5;   // px，坏 PnP 会到 3.5px
 constexpr double kMaxTargetRange = 15.0;     // m，明显跑飞的结果直接丢弃
 constexpr double kAssociationGate = 0.15;    // m，欧氏粗门控，防换板/坏观测
-// 第七轮：CA 两帧初始化的速度物理上界（= lesson05 的 kMaxTrackSpeed 同值，
-// 训练靶峰值速度 0.79 m/s × 1.5 安全系数）。仅用于拒绝跨物体配对，不是 Q/R。
+// CA 两帧初始化的速度物理上界（训练靶峰值 0.79 m/s × 1.5），用于拒绝
+// 跨物体配对。
 constexpr double kCaInitMaxSpeed = 1.2;      // m/s
 constexpr double kMahalanobisGate = 11.34;   // 3 自由度卡方 99%，硬门控
 
@@ -46,31 +46,24 @@ constexpr double kInitialVelocityVariance = 1.0 * 1.0;    // (m/s)^2
 constexpr double kInitialAccelerationVariance = 3.0 * 3.0;  // (m/s^2)^2
 
 // --- 整车滤波器参数（旋转靶）---
-constexpr int kPlateCount = 4;                        // 哨兵/步兵 4 块板，90° 间隔
-// 板到车心的水平半径是已知设备参数（D004 实测 0.21 m），直接固定。
-// E004 曾把 r 放进状态一起估：r 弱可观测（"车心贴在板上 + r→0"的解同样
-// 满足所有测量），滤波器滑进去后马氏门反而把正确观测拒掉，r 死锁在
-// 0.017 m 附近、车心跟着板摆 ±0.7 m。固定 r 后该退化消失。
-constexpr double kVehicleRadius = 0.21;               // m，训练哨兵装甲半径（D004 测量）
+constexpr int kPlateCount = 4;                        // 4 块板，90° 间隔
+// 板到车心的水平半径是已知设备参数，直接固定（把 r 放进状态会滑进
+// "车心贴板 + r→0"的退化解，位置/朝向创新为 0 无法自纠）。
+constexpr double kVehicleRadius = 0.21;               // m，装甲半径（实测）
 constexpr double kVehicleYawMeasSigma = 0.03;         // rad，PnP 板朝向噪声约 1.7°
 constexpr double kVehicleYawMeasVariance =
     kVehicleYawMeasSigma * kVehicleYawMeasSigma;
 constexpr double kVehicleSlotGate = 0.7;              // rad，槽位匹配最大角误差
 constexpr double kVehicleMahalanobisGate = 13.3;      // 卡方(4, 99%)，硬门控
-// 第五轮：位置硬门（固定几何门，不受 P 膨胀影响）。
-// 依据：真板同帧模型错配 ≤ r·ω·dt ≈ 1.4cm + 车心漂移 + 3σ_pos ≈ 2.4cm，
-// 0.15m 有 4 倍以上裕量；能量机关灯条等假目标（实测位置偏差 0.5~0.9m）
-// 被确定性排除，不再经由 P 膨胀的马氏门漏进滤波器。
+// 位置硬门：真板模型错配 ≤2.4 cm，0.15 m 有 4 倍裕量；假目标（偏差
+// 0.5~0.9 m）被确定性排除。
 constexpr double kVehiclePosGate = 0.15;              // m
-// 第十三轮：kVehicleInitYawDelta（固定 0.5 rad）废弃——dt 感知门见
-// vehicle_observe 初始化路径（|Δyaw| ≤ ω_max·dt + 3σ_yaw，且 dt ≥ 0.02 s）。
+// 初始化两帧同板判据（|Δyaw| ≤ ω_max·dt + 3σ_yaw 且 dt ≥ 0.02 s）在
+// vehicle_observe 初始化路径。
 constexpr double kVehicleMaxRejections = 15;          // 连续拒观测超限 → 重新初始化
-// 原 kVehicleActiveOmega / kVehicleActiveUpdates / kVehicleActiveOmegaVar
-// 已迁移到 include/vehicle_assoc.hpp（数值不变），由可信度状态机使用。
-// 整车接管后的最长断观测时间。E004 原为 0.2 s（和单板 CA 共用），旋转靶
-// 斜视角度下检测断续，0.2 s 一断就整帧无输出、占空比掉到 ~60%。整车模型
-// 是常角速度外推（θ+ω·t 精确），撑到 1 s 仍可靠，占空比不再被检测空窗吃掉。
-constexpr double kVehicleHoldTimeout = 1.0;           // s，无观测仍持续输出的上限
+// 整车接管后的最长断观测时间（旋转靶检测断续，0.2 s 会整帧无输出；
+// 常角速度外推撑 1 s 仍可靠）。
+constexpr double kVehicleHoldTimeout = 1.0;           // s
 constexpr double kVehicleCenterPosNoise = 1e-4;       // m^2/s，车心位置过程噪声密度
 constexpr double kVehicleCenterVelNoise = 0.05;       // (m/s)^2/s，车心速度过程噪声密度
 constexpr double kVehicleThetaNoise = 1e-6;           // rad^2/s，theta 过程噪声密度
@@ -78,7 +71,7 @@ constexpr double kVehicleOmegaNoise = 1e-3;           // (rad/s)^2/s，omega 过
 
 constexpr bool kDebugPrint = true;
 
-// 第七轮诊断：CA 两帧初始化被速度上界门拒绝的累计次数（跨物体配对计数）。
+// 诊断：CA 两帧初始化被速度上界门拒绝的累计次数。
 int ca_init_rejections_ = 0;
 
 // 讲义的云台系（x 前、y 左、z 上） -> 仿真器模型系（+x 右、+y 上、-z 前）。
@@ -204,8 +197,7 @@ std::optional<Observation> observe_armor(const Armor& armor,
   const double range = observation.p_world.norm();
   if (range < 0.3 || range > kMaxTargetRange) return std::nullopt;
 
-  // 板外法线的水平朝向角（世界系），整车滤波器用它区分"哪块板"。
-  // PnP 物体系 +z 是板法线；可见板的外法线必然指向相机一侧，否则取反。
+  // 板外法线的水平朝向角（世界系）；可见板的外法线指向相机一侧，否则取反。
   cv::Mat rotation;
   cv::Rodrigues(rvec, rotation);
   Eigen::Vector3d normal_camera(rotation.at<double>(0, 2),
@@ -337,11 +329,8 @@ void initialize_filter(TrackingState& state, const Eigen::Vector3d& position,
 
 // ---------------- 整车滤波器（旋转靶） ----------------
 //
-// 模型（tup 式，见 docs/lesson05_auto_aim_open_source_analysis.md §6.4）：
-//   板 i 的世界位置  p_i = c + r * u(theta + i * 2π/N)，u(φ) = (cos φ, sin φ, 0)
-//   板 i 的朝向角    θ_i = theta + i * 2π/N（外法线水平方向）
-// 测量 z = [p_x, p_y, p_z, θ_plate]，θ_plate 由 PnP rvec + imu_q 给出。
-// 换板只改变槽位 i，状态 theta/omega/车心连续，不需要重置。
+// 模型：板 i 位置 p_i = c + r·u(theta + i·2π/N)，朝向角 θ_i = theta + i·2π/N；
+// 测量 z = [p_x, p_y, p_z, θ_plate]；换板只改变槽位，状态连续。
 double wrap_pi(double angle) { return std::remainder(angle, 2.0 * kPi); }
 
 // 板朝向角在水平面的单位向量（板外法线方向，也即车心指向板的方向）。
@@ -371,9 +360,8 @@ void vehicle_predict(VehicleFilter& vehicle, double dt) {
   vehicle.P = f * vehicle.P * f.transpose() + vehicle_process_noise(dt);
 }
 
-// ---------------- 阶段0 观测诊断结构（纯记录，不参与滤波/控制） ----------------
-// 每条进入整车滤波器的观测一份，字段全部是"发生了什么"，不包含任何判断结论。
-// 单位约定：角度 rad、长度 m、时间 s。
+// ---------------- 观测诊断结构（纯记录，不参与滤波/控制）----------------
+// 单位：角度 rad、长度 m、时间 s。
 struct VehicleObsDiag {
   // 观测流（由 DiagLog 填写，跨帧/同帧统一按到达顺序）
   double dt_obs_s = 0;         // 距上一条已记录观测的时间（s，未 clamp）
@@ -408,7 +396,7 @@ struct VehicleObsDiag {
   int rejections_after = 0;
 };
 
-// 槽位匹配 + EKF 更新。返回 false 表示该观测被拒（换板噪声/坏 PnP/发散）。
+// 槽位匹配 + EKF 更新。返回 false 表示该观测被拒。
 bool vehicle_update(VehicleFilter& vehicle, const Observation& observation,
                     TimePoint timestamp, VehicleObsDiag* diag) {
   const double theta = vehicle.x(6);
@@ -431,7 +419,7 @@ bool vehicle_update(VehicleFilter& vehicle, const Observation& observation,
   const Eigen::Vector3d predicted =
       vehicle.x.head<3>() + kVehicleRadius * u;
 
-  // 测量雅可比：h = [c + r*u(φ); φ]，r 是固定常量不进状态。
+  // 测量雅可比：h = [c + r·u(φ); φ]，r 固定不进状态。
   Eigen::Matrix<double, 4, 8> h = Eigen::Matrix<double, 4, 8>::Zero();
   h.block<3, 3>(0, 0).setIdentity();
   h.block<3, 1>(0, 6) = kVehicleRadius * u_prime;
@@ -453,13 +441,13 @@ bool vehicle_update(VehicleFilter& vehicle, const Observation& observation,
   innovation(3) = residual_yaw;
   if (diag) diag->pos_innov_m = innovation.head<3>().norm();
 
-  // 位置硬门（第五轮）：固定几何门，与协方差无关。
+  // 位置硬门：固定几何门，与协方差无关。
   if (innovation.head<3>().norm() > kVehiclePosGate) {
     if (diag) diag->reject_reason = 5;
     return false;
   }
 
-  // 马氏硬门控：挡住换板瞬间的坏 PnP（边缘朝向的板朝向/位置都不可靠）。
+  // 马氏硬门控：挡住换板瞬间的坏 PnP。
   const double d2 = innovation.transpose() * s_inv * innovation;
   if (diag) diag->d2 = d2;
   if (!std::isfinite(d2)) {
@@ -536,12 +524,10 @@ void vehicle_observe(VehicleFilter& vehicle, const Observation& observation,
     vehicle.last_obs_time = timestamp;
     return;
   }
-  // 第十三轮：初始化两帧判据改为 dt 感知。固定 0.5 rad 门在相邻帧
-  // （dt≈0.036 s）允许 13.9 rad/s 的假转速通过（假检测对把 EKF ω 初始化
-  // 成发散值，实机实测 5.77 rad/s）；同帧双板 dt≈0 还会产生 0/0 的 NaN
-  // ω0。改用与跨帧关联门同形：|Δyaw| ≤ ω_max·dt + 3σ_yaw，并要求最小
-  // 时间间隔；ω0 再按 ω_max 物理上限截断。
-  constexpr double kMinInitDt = 0.02;  // s，同帧/近帧观测不初始化
+  // 初始化两帧判据与跨帧关联门同形（|Δyaw| ≤ ω_max·dt + 3σ_yaw），
+  // 并要求最小时间间隔；ω0 按物理上限截断（固定门会放行假转速并产生
+  // NaN 初始化）。
+  constexpr double kMinInitDt = 0.02;  // s
   const double init_yaw_tol =
       vehicle_assoc::kMaxExpectedOmega * dt + 3.0 * kVehicleYawMeasSigma;
   if (dt < kMinInitDt) {
@@ -552,7 +538,7 @@ void vehicle_observe(VehicleFilter& vehicle, const Observation& observation,
   }
   if (std::abs(wrap_pi(observation.world_yaw - vehicle.last_obs_yaw)) >
       init_yaw_tol) {
-    // 两帧之间换了板：把当前观测当作新的第一帧，等下一帧同板再初始化。
+    // 两帧之间换了板：当前观测作新的第一帧。
     if (diag) diag->phase = 2;
     vehicle.last_obs_yaw = observation.world_yaw;
     vehicle.last_obs_time = timestamp;
@@ -586,9 +572,7 @@ void vehicle_observe(VehicleFilter& vehicle, const Observation& observation,
   }
 }
 
-// 整车模型是否允许接管输出：由可信度状态机（vehicle_assoc.hpp）决定，
-// 只有 VEHICLE_ACTIVE 才输出；CANDIDATE 仅积累证据。失联宽限已由状态机
-// 的 1.0 s 超时回退覆盖，这里不再重复判定。
+// 整车模型接管输出：只有信任状态 ACTIVE 才输出；失联宽限由状态机覆盖。
 std::optional<Target> vehicle_target(const VehicleFilter& vehicle,
                                      TimePoint timestamp) {
   if (vehicle.trust != VehicleTrust::ACTIVE) return std::nullopt;
@@ -600,8 +584,7 @@ std::optional<Target> vehicle_target(const VehicleFilter& vehicle,
   const double theta = vehicle.x(6) + vehicle.x(7) * dt_hold;
   Target target;
   target.has_vehicle = true;
-  // position 只作第五讲的初始猜测（迭代里会被整车预测覆盖）；
-  // velocity/acceleration 用整车中心量，避免触发尖峰门控。
+  // position 只作第五讲的初始猜测；velocity/acceleration 用整车中心量。
   target.position = center + kVehicleRadius * plate_direction(theta);
   target.velocity = vehicle.x.segment<3>(3);
   target.acceleration.setZero();
@@ -611,17 +594,11 @@ std::optional<Target> vehicle_target(const VehicleFilter& vehicle,
   target.omega = vehicle.x(7);
   target.radius = kVehicleRadius;
   target.plate_count = vehicle.plate_count;
-  // 第三/五/十轮：旋转几何估计（统一车辆相位模型，纯位置驱动 + 槽位
-  // 归一化 + 加权鲁棒回归）**可做有界预测**时，用其圆心/半径/角速度/相位
-  // 整体覆盖 EKF 值——位置角回归的 ω 不受法线斜视角偏差影响（实测法线
-  // 角速率偏低 22%）；统一相位跨换板连续，参考集合 {θ+k·2π/N} 与 EKF 一致，
-  // 可直接替换。predict_ok 含"不确定度决定的外推有效期"，有效期一过即
-  // 停止使用旧相位（不再追逐过期预测）。
+  // 统一车辆相位模型可做有界预测时，用其圆心/半径/角速度/相位覆盖 EKF
+  // 值（位置角回归的 ω 不受法线斜视角偏差影响）；predict_ok 过期即停用。
   if (vehicle.rotation.predict_ok(timestamp)) {
-    // 第十一轮：圆心外推与相位预测使用同一时间基准——圆心的参考时刻是
-    // 最近可靠样本时刻（rotation.ref_time()），外推到图像时刻 timestamp；
-    // 相位 theta_at(timestamp) 同样以图像时刻为基准，命中解算再统一
-    // 叠加 latency + t_flight（不重复）。
+    // 圆心外推与相位预测统一以图像时刻为基准（圆心参考时刻为最近可靠
+    // 样本时刻）。
     const double dt_rm =
         seconds_between(timestamp, vehicle.rotation.ref_time());
     target.center = vehicle.rotation.center() +
@@ -643,12 +620,8 @@ std::optional<Target> vehicle_target(const VehicleFilter& vehicle,
   return target;
 }
 
-// 整车模式的预测框：预测"命中时刻最正对枪口的那块板"的世界位置，
-// 投影成像素后把当前观测板的四角平移过去（和单板 CA 的框同一画法）。
-// 单板 CA 的预测框在换板时是垃圾（外推的板已经转走），整车模型能
-// 直接算出一块真实的板在 horizon 后的位置，所以整车模式也要画框。
-// 第十轮：直接用 vehicle_target 输出的统一车辆状态（RM 相位/圆心/半径
-// 或 EKF 回退值），保证画面与瞄准用的是同一套状态。
+// 整车模式的预测框：预测"horizon 后最正对枪口的板"的世界位置并投影；
+// 直接用 vehicle_target 的统一车辆状态，保证画面与瞄准用同一套状态。
 void draw_vehicle_prediction(TrackingState& state, const Target& vt,
                              const Observation& observation,
                              const Eigen::Quaterniond& q,
@@ -663,7 +636,7 @@ void draw_vehicle_prediction(TrackingState& state, const Target& vt,
   const Eigen::Vector3d center_pred =
       center + vt.center_velocity * horizon;
 
-  // 预测时刻最正对枪口（云台原点，近似）的那块板。
+  // 预测时刻最正对枪口（云台原点，近似）的板。
   const double phi_shoot = std::atan2(-center_pred.y(), -center_pred.x());
   const int slot = static_cast<int>(std::lround(
       wrap_pi(phi_shoot - theta_pred) * vt.plate_count / (2.0 * kPi)));
@@ -730,8 +703,6 @@ std::optional<Observation> choose_observation(
   }
 
   // 已初始化：用预测协方差做马氏距离硬门控。
-  // 参考河北科技大学学报的对比：马氏硬门控 ID 正确率 99.65%，
-  // 明显高于最近邻 89.70%；这里不需要 JPDA。
   const Eigen::Matrix<double, 9, 9> f = transition_matrix(prediction_dt);
   const Eigen::Matrix<double, 9, 9> p_pred =
       f * state.P * f.transpose() + process_noise(prediction_dt);
@@ -757,7 +728,7 @@ std::optional<Observation> choose_observation(
   return *best;
 }
 
-// 没有可用观测时的统一处理：预测框和误差立即失效，超时则重置滤波器。
+// 没有可用观测时的统一处理：可视化立即失效，超时则重置滤波器。
 void mark_missed(TrackingState& state, TimePoint timestamp) {
   state.has_prediction = false;
   state.has_prediction_error = false;
@@ -770,9 +741,8 @@ void mark_missed(TrackingState& state, TimePoint timestamp) {
   }
 }
 
-// 短暂丢检（单帧/几帧）时不立刻断输出：把滤波器状态外推到当前时刻继续
-// 输出目标。第五讲的连续帧门控不会被打断，FIRE 占空比因此提高；
-// 超过 kLostTimeout 后 mark_missed 已重置滤波器，这里返回 nullopt。
+// 短暂丢检时把滤波器状态外推到当前时刻继续输出（提高 FIRE 占空比）；
+// 超过 kLostTimeout 后滤波器已重置，返回 nullopt。
 std::optional<Target> hold_target(TrackingState& state, TimePoint timestamp) {
   if (!state.initialized || !state.has_last_seen) return std::nullopt;
   if (seconds_between(timestamp, state.last_seen) > kLostTimeout) {
@@ -860,20 +830,15 @@ void print_vehicle_debug(const VehicleFilter& vehicle,
   std::cout << '\n';
 }
 
-// ---------------- 阶段0 诊断日志器 ----------------
-// 只记录、不参与任何滤波/控制/输出选择。三个 CSV 文件：
-//   frame.csv  帧级：每帧一行（帧序、时刻、观测数、更新数、整车状态与激活标志）
-//   obs.csv    观测级：每条进入整车滤波器的观测一行（按原有顺序，含槽位/残差/拒绝原因）
-//   pairs.csv  跨帧配对候选：上一帧观测 × 当前帧观测 的原始差异统计（纯诊断，未验证）
-// 单位约定：角度 rad、长度 m、时间 s（字段名带后缀标注）。
-// 帧行由"下一次 begin_frame"写出（带上一帧结束时累计的更新/拒绝计数）；
-// 最后一次的帧行在析构时补写。文件每 300 帧 flush 一次，退出时关闭。
+// ---------------- 诊断日志器（/tmp/hnurm_diag，纯记录）----------------
+// frame.csv 帧级 / obs.csv 观测级 / pairs.csv 跨帧配对候选。
+// 单位：角度 rad、长度 m、时间 s。文件每 300 帧 flush，退出时关闭。
 class DiagLog {
  public:
   DiagLog() { open(); }
   ~DiagLog() { write_pending_frame(); frame_.close(); obs_.close(); pairs_.close(); }
 
-  // 必须在车辆观测循环之前调用；pairing 使用上一帧与本帧的观测快照。
+  // 必须在车辆观测循环之前调用。
   void begin_frame(TimePoint timestamp, std::size_t n_armors,
                    const std::vector<Observation>& observations,
                    const TrackingState& state) {
@@ -935,8 +900,7 @@ class DiagLog {
     }
   }
 
-  // 每条实际进入整车 EKF 的观测在 vehicle_observe 返回后调用一次
-  // （第一轮修改后每帧最多一条；link 为跨帧关联结果）。
+  // 每条进入整车 EKF 的观测调用一次（每帧最多一条；link 为关联结果）。
   void obs_row(VehicleObsDiag& d, TimePoint timestamp,
                const vehicle_assoc::AssocResult& link) {
     ++cur_n_fed_;
@@ -1072,23 +1036,13 @@ DiagLog& diag_log() {
 
 }  // namespace
 
-// 第四讲：位姿、坐标与基础跟踪
+// 第四讲：位姿、坐标与基础跟踪。
 //
-// 输入格式：
-//   armors     : const std::vector<Armor>&，第三讲输出的本帧装甲板观测。
-//   timestamp  : TimePoint，本帧图像时刻；只能与其他 TimePoint 求时间差。
-//   imu_q      : const Eigen::Quaterniond&，图像时刻的归一化姿态四元数。
-//   calibration: const CameraCalibration&：
-//                matrix=3x3 CV_64F 相机内参；distortion=1x5 CV_64F 畸变；
-//                camera_to_gimbal=相机到云台的 3x3 旋转矩阵；
-//                camera_to_gimbal_translation=相机到云台平移，单位 m。
-//   state      : TrackingState&，仅本讲使用的跨帧状态；函数需要原地更新。
-// 输出格式：
-//   std::optional<Target>。有目标时：
-//   - position : IMU 稳定参考系中、相对云台原点的目标向量，单位 m；
-//   - velocity : 同一参考坐标系中的目标速度，单位 m/s。
-//   本课程统一使用 x 向前、y 向左、z 向上的右手坐标系。
-//   无有效观测、PnP 失败或跟踪未建立时返回 std::nullopt。
+// 输入：armors（第三讲检测输出）、timestamp（图像时刻）、imu_q（图像
+// 时刻姿态四元数）、calibration、state（跨帧状态，原地更新）。
+// 输出：std::optional<Target>——position/velocity 为 IMU 稳定系中相对
+// 云台原点的目标向量与速度（m、m/s；世界系 x 前 / y 左 / z 上）。
+// 无有效观测或跟踪未建立时返回 std::nullopt。
 std::optional<Target> lesson04_tracking(
     const std::vector<Armor>& armors, TimePoint timestamp,
     const Eigen::Quaterniond& imu_q, const CameraCalibration& calibration,
@@ -1114,11 +1068,8 @@ std::optional<Target> lesson04_tracking(
     }
   }
 
-  // 1.5 整车滤波器（第一轮修改）：
-  //     跨帧同板关联（vehicle_assoc.hpp）→ 每帧最多一条同板连续观测更新 EKF
-  //     → 可信度状态机决定是否允许接管。原始观测全部保留给单板 CA 使用。
-  // 阶段0诊断：begin_frame 记录帧级信息与跨帧配对候选，
-  //           obs_row 记录实际进入 EKF 的观测（含关联信息）。
+  // 1.5 整车滤波器：跨帧同板关联 → 每帧最多一条同板观测更新 EKF →
+  //     可信度状态机决定是否允许接管；原始观测全部保留给单板 CA。
   diag_log().begin_frame(timestamp, armors.size(), observations, state);
   std::vector<VehicleAssocObs> assoc_obs;
   assoc_obs.reserve(observations.size());
@@ -1134,9 +1085,8 @@ std::optional<Target> lesson04_tracking(
                     &obs_diag);
     diag_log().obs_row(obs_diag, timestamp, assoc);
   }
-  // 第十轮：统一车辆相位模型吃本帧**全部**观测（任意板，槽位关联在模型
-  // 内部按预测完成）。同板关联仍只喂 EKF（车心/速度平滑），两者并行。
-  // 板数 N 从车辆模型配置（kPlateCount）读入，不在多个文件重复硬编码。
+  // 统一车辆相位模型吃本帧全部观测（槽位关联在模型内部）；同板关联只
+  // 喂 EKF，两者并行。板数 N 从车辆模型配置读入。
   state.vehicle.plate_count = kPlateCount;
   state.vehicle.rotation.set_plate_count(state.vehicle.plate_count);
   for (const Observation& o : observations) {
@@ -1145,9 +1095,8 @@ std::optional<Target> lesson04_tracking(
   }
   {
     const bool rm_predict_ok = state.vehicle.rotation.predict_ok(timestamp);
-    // 第十轮：接管证据以统一车辆相位模型为准——被接受证据 = EKF 接受
-    // 或 RM 接受本帧观测；一致性参照用 RM 的 ω·dt（EKF 发散时其 ω 参照
-    // 会把一致链清零，证据永远积累不起来）。
+    // 接管证据以统一车辆相位模型为准：被接受证据 = EKF 接受或 RM 接受；
+    // 一致性参照用 RM 的 ω·dt。
     const bool rm_accepted = state.vehicle.rotation.accepted_last_add();
     const double omega_dt_pred_rad = assoc.has_link
         ? state.vehicle.rotation.omega() * assoc.dt_s
@@ -1157,10 +1106,8 @@ std::optional<Target> lesson04_tracking(
                                 obs_diag.accepted || rm_accepted,
                                 state.vehicle.rotation.valid(), rm_predict_ok);
   }
-  // 第十二轮：模型选择（每帧执行，含无观测帧）——按整车角速度 + 迟滞在
-  // CA（平移/静止）与 RM（旋转）两个独立分支间选择；RM 可靠性过期后
-  // 立即退出旋转分支，不再使用过期预测。ω 优先用 RM 的位置角回归值
-  // （无系统偏差），RM 未可靠前用 EKF 的 ω 作过渡估计。
+  // 模型选择（每帧执行，含无观测帧）：按整车角速度 + 迟滞在 CA/RM 两个
+  // 独立分支间选择；RM 可靠性过期即退出旋转分支。
   {
     const bool rm_ready = state.vehicle.rotation.predict_ok(timestamp);
     const double omega_sel =
@@ -1169,9 +1116,8 @@ std::optional<Target> lesson04_tracking(
   }
   vehicle_assoc::store_prev_frame(state.vehicle, assoc_obs, timestamp);
 
-  // 第十二轮：CA/RM 两个独立预测分支。模型选择器决定本帧走哪条分支：
-  // RM 模式才允许整车模型接管输出；CA 模式（平移/静止）直接使用 CA 输出，
-  // 整车模型的状态估计/预测不参与、不污染 CA 路径。
+  // CA/RM 两个独立预测分支：RM 模式才允许整车模型接管输出；CA 模式
+  // 直接使用 CA 输出，整车模型不参与、不污染 CA 路径。
   const bool rm_mode =
       state.model_selector.mode() == training::model_selector::Mode::RM;
   if (observations.empty()) {
@@ -1234,13 +1180,11 @@ std::optional<Target> lesson04_tracking(
       return std::nullopt;
     }
 
-    // 第二帧：两帧位置差作为初始速度，初始化匀速卡尔曼滤波器。
+    // 第二帧：两帧位置差作为初始速度，初始化卡尔曼滤波器。
     const Eigen::Vector3d initial_velocity =
         (observation.p_world - state.previous_position) / dt;
-    // 第七轮：初始化速度物理上界门。跨物体配对（换靶瞬间：旧靶板→新靶板、
-    // 能量机关灯条等）在单帧内产生 0.1m+ 位置跳变 → v0 远超训练靶物理上限
-    // （平移靶峰值 0.79 m/s）。此时判定两帧不是同一目标，退回第一帧重新等
-    // 配对——从源头阻止坏 v0 污染滤波器（实测 v=2.3、a=2.9 均由此产生）。
+    // 初始化速度物理上界门：跨物体配对产生的位置跳变会使 v0 超物理上限，
+    // 判定两帧不是同一目标，退回第一帧重新等配对。
     if (initial_velocity.norm() > kCaInitMaxSpeed) {
       ++ca_init_rejections_;
       state.previous_position = observation.p_world;
@@ -1293,9 +1237,7 @@ std::optional<Target> lesson04_tracking(
   target.fresh_observation = true;  // 刚用新观测更新
   target.vehicle_trust = static_cast<int>(state.vehicle.trust);
 
-  // 4.5 整车模型接管（仅 RM 分支）：旋转靶时输出整车状态
-  //     （含选板所需 yaw/omega/半径），预测框也换用整车预测
-  //     （命中时刻最正对枪口的那块板），不再跳过。
+  // 4.5 整车模型接管（仅 RM 分支）：输出整车状态，预测框换用整车预测。
   if (rm_mode) {
     if (auto vt = vehicle_target(state.vehicle, timestamp)) {
       vt->fresh_observation = assoc.has_link;

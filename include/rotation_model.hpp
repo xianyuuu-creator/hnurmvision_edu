@@ -1,35 +1,25 @@
 #pragma once
-// 第十轮重构：旋转装甲板的统一车辆相位模型（稀疏观测下的完整运动学）。
+// 旋转装甲板整车运动学模型（统一车辆相位）。
 //
-// 模型：板 i 的世界位置 P_i(t) = C + R·u(θ(t) + i·2π/N)，u(φ)=(cos φ, sin φ, 0)
-//       统一车辆相位 θ(t) = θ0 + ω·(t−t0) + ½α·(t−t0)²（α 由岭回归约束，
-//       数据不足时自动趋 0）。
-//       θ 与位置角 φ_obs 的关系：θ_obs = φ_obs − k·2π/N，k 取使
-//       |wrap(θ_obs − θ_pred)| 最小的槽位——换板只更新槽位，不切断相位链。
+// 模型：板 i 位置 P_i = C + R·u(θ + i·2π/N)，u(φ) = (cos φ, sin φ, 0)，
+//       车辆相位 θ(t) = θ0 + ω·(t−t0) + ½α·(t−t0)²（α 岭回归约束，数据
+//       不足时趋 0）。观测位置角 φ_obs 与相位的关系：
+//         θ_obs = φ_obs − k·2π/N，k 取使 |wrap(θ_obs − θ_pred)| 最小者
+//       （换板只更新槽位，不切断相位链）。
 //
-// 与旧版（第五~九轮）的关键区别：
-//   1) 相位锚点持久化：θ 的参考锚点只在真正断链/初始化时重设，不随滑动窗口
-//      首样本变化。旧版每次 refit 把窗口第一条样本的位置角当锚点，窗口滑动
-//      跨过换板时 θ_now 跳变 ±π/2，命中点在板与板之间横跳（抽动根因之一）。
-//   2) 预测式槽位关联：每条观测按"上一个可靠样本 θ + ω·Δt"（链式）预测
-//      当前相位，时间缺口 > kChainGap 才改用持久锚点预测或重新锚定；
-//      关联残差超门限的观测直接判为不可靠（假检测/歧义），只降权不污染 ω。
-//   3) 全部观测入窗（不再只吃同板关联观测）；权重 = 槽位关联置信度 ×
-//      PnP 位置不确定度（∝距离）× 法线一致性（软约束）× 鲁棒残差重加权。
-//      法线仍不作 ω 回归输入（第五轮结论：斜视角下法线角速率有系统偏差）。
-//   4) 圆心/半径连续时间估计：新拟合相对上一估计限步长平滑，杜绝窗口更新
-//      造成的跳变；圆心/半径/相位估计共用同一套样本，彼此一致。
-//   5) 前向预测验证：留一法检验最近样本（不含该样本的拟合必须能预测它），
-//      不只回看整体拟合残差。
-//   6) 有界外推：相位不确定性 σ_θ(t)=σ_θ0+σ_ω·t 增长到槽位关联歧义门限
-//      kPhaseTol 之前的时长为最大外推时间（上限 kHoldMax），超过即停止
-//      使用该模型——预测有效期由不确定度与运动速度决定，不无限外推。
-//   7) 板数 N 从车辆模型配置读入（set_plate_count），不再硬编码。
+// 估计流程（每次 add 全量 refit）：
+//   1) 圆拟合：法线种子（C = p − R·u(yaw) 中位数，yaw 为板外法线角）+
+//      高斯牛顿精化；种子一致性自举权重剔除异簇/假检测（距种子圆 >0.06 m
+//      或距圆心 <R/2 置 0）；r 带先验（首次强先验锚定设备参数 0.21 m，
+//      之后弱先验）；镜像分支由物理约束排除（圆心水平距离 ≥ 最近板）。
+//   2) 槽位关联：链式预测 θ_pred = θ_prev + ω·Δt（未收敛时用 yaw 速率
+//      中位数引导）；断链判据 = 预测不确定度达到槽位歧义门限；样本权重 =
+//      关联置信度 × 距离不确定度 × 法线一致性，外加圆一致性门（0.1 m）。
+//   3) ω/α 回归：加权最小二乘 + 鲁棒重加权 + 硬拒（|r|>4σ 置 0）+ 留一法
+//      前向验证。
+//   4) 输出：theta_at(t) 由持久锚点外推（跨 refit 连续，无 ±π/2 跳变）；
+//      predict_ok 由不确定度决定外推有效期（上限 1 s），过期即停用。
 //
-// 仍然保持：Kåsa 代数种子 + 高斯牛顿几何精化（第八轮）；kMinSamples=8
-// （第八轮按真实旋转靶稀疏观测调定）；kWindowArc 第八轮 2.0→1.0、第十轮
-// 1.0→0.7（有 r 先验钉住退化方向 + 法线种子，短弧仍可确定圆心）。
-
 #include "types.hpp"
 
 #include <algorithm>
@@ -46,32 +36,23 @@ namespace rotation {
 
 // ---- 窗口与拟合门限 ----
 constexpr std::size_t kMaxWindow = 60;  // 样本数（稀疏检测下 ≈10 s，多圈覆盖）
-constexpr std::size_t kSeedSamples = 20;  // 法线种子只用最近 20 条（换靶切换快）
-// 关联的圆一致性门：观测到当前圆心的距离与半径差超过它判为异簇/假检测。
-constexpr double kCircleGate = 0.10;  // m（≈12σ_pos，远小于异靶距离）
-constexpr std::size_t kMinSamples = 8;  // 回归所需可靠样本下限（第八轮 12→8）
-// 圆心/半径可观测所需弧长（第十轮：第八轮 2.0→1.0；有 r 先验钉住退化
-// 方向后，短弧上圆心由法线种子 + 几何残差仍可确定，实测稀疏观测下
-// 采样弧长达到 1.0 需 5~6 s（弧段极值采样概率低），0.7 rad 在 ~2 s 内
-// 可达，σ_Cx ≈ σ_pos/(sin(0.35)·√n) ≈ 8 mm，满足瞄准精度）。
+constexpr std::size_t kSeedSamples = 20;  // 法线种子样本数（最近 20 条）
+constexpr double kCircleGate = 0.10;  // m，关联圆一致性门（≈12σ_pos）
+constexpr std::size_t kMinSamples = 8;  // 回归所需可靠样本下限
+// 圆心/半径可观测所需弧长：有 r 先验 + 法线种子后短弧仍可定圆心；
+// 0.7 rad 在稀疏检测下 ~2 s 可达（1.0 需 5~6 s）。
 constexpr double kWindowArc = 0.7;
 constexpr double kMinArc = 0.5;         // rad，ω 回归所需统一相位跨度
-constexpr double kChainGap = 0.5;       // s，断链判定的最小时间缺口
-constexpr double kChainGapHardMax = 3.0; // s，断链判定的时间缺口上限
-// 断链判定（第十轮）：不是固定 0.5 s，而是"预测不确定度达到槽位关联
-// 歧义门限"的时间——(σ_ω+漂移先验)·gap ≤ kPhaseTol−kAssocSigma 时槽位
-// 仍可唯一关联，相位链不因观测空窗中断（0.5 s 固定门在稀疏观测下会
-// 把回归段反复切断，可靠样本永远凑不满）。σ_ω 未收敛时用漂移先验
-// （~2 s），收敛后更长（~5 s），上下限 [kChainGap, kChainGapHardMax]。
+// 断链判定的时间缺口：预测不确定度达到槽位歧义门限前不断链，
+// (σ_ω+漂移先验)·gap ≤ kPhaseTol−kAssocSigma，上下限如下。
+constexpr double kChainGap = 0.5;       // s，最小
+constexpr double kChainGapHardMax = 3.0; // s，最大
 constexpr double kAssocGate = 0.35;     // rad，槽位关联残差超过即判不可靠
 constexpr double kAssocSigma = 0.12;    // rad，关联置信度权重尺度
 constexpr double kNormalSigma = 0.25;   // rad，法线一致性软约束尺度
 constexpr double kNormalReject = 0.8;   // rad，法线与位置角差超过即拒（假检测）
 constexpr double kChainWeightMin = 0.3; // 权重达到它才可作链式预测锚点
 constexpr double kMaxExpectedOmega = 3.0;  // rad/s，|ω| 物理上限
-// 第十三轮：0.3 → 0.15。σ_ω=0.25 的拟合（误差 12%）也能通过旧门并接管，
-// 命中提前量随之失真；真实数据 σ_ω≈0.06、离线收敛后 0.003~0.007，
-// 0.15 留 2 倍以上裕量，同时挡住弱拟合进入 ACTIVE。
 constexpr double kMaxOmegaSigma = 0.15;  // rad/s，σ_ω 超过即不可信
 constexpr double kMaxAlpha = 1.0;       // rad/s²，|α| 物理上限
 constexpr double kAlphaPrior = 0.3;     // rad/s²，α 岭回归先验
@@ -85,39 +66,24 @@ constexpr double kMaxCenterStep = 0.03; // m，圆心每次拟合的最大平滑
 constexpr double kMaxRadiusStep = 0.02; // m，半径每次拟合的最大平滑步长
 // 门控拟合与当前估计差超过它 = 目标切换/初始收敛：直接采用（平滑步长
 // 只防窗口更新的小幅跳变，不拖慢初始收敛）。
-// 第十三轮：0.30 → 1.0。0.30 时同一目标上一次"通过门控但偏离 0.35 m"的
-// 坏拟合会被直接采纳，圆心瞬移 → 预测偏移（甩飞诱因）；训练场景换靶
-// 位移以米计，1.0 m 仍能即时采纳换靶，0.3~1.0 m 的偏差走限步长平滑。
+// 拟合与当前估计差超过它视为换靶/初始收敛，直接采纳；否则限步长平滑。
 constexpr double kCenterReinitJump = 1.0;  // m
-// 第十三轮：模型长期失效后的相位重锚定时长——超过它丢弃旧相位基准与
-// 全部槽位赋值，观测重新关联（换靶后旧 θ_ref/ω 按旧转速预测，新目标
-// 样本残差必超关联门，不重锚定旋转分支将永久失效）。
+// 长期失效后丢弃旧相位基准与槽位赋值重新关联的时长。
 constexpr double kStaleReanchorS = 1.5;    // s
-constexpr double kHardRejectSigma = 4.0;   // 硬拒：|r| > 4σ 的样本置 0 再拟合
+constexpr double kHardRejectSigma = 4.0;   // 回归硬拒：|r| > 4σ 置 0 再拟合
 // 连续时间估计先验权重：GN 代价中向"上一帧已接受估计"加 Tikhonov 项
 // λ·(‖C−C_prev‖²+(r−r_prev)²)。部分弧上 (Cx,r) 弱可观测，无先验时 GN
 // 会滑向"大圆套短弧"的退化解（实测 r=1.23、rms 却只 0.014，数据本身
 // 分辨不了）；先验把漂移钉在上一估计附近，数据充分时仍能逐步跟随真实
 // 变化（收敛率 ≈ 数据权重/(数据权重+λ)，约 40/43 每轮）。
-// 第十三轮：3 → 8。(Cx,r) 弱方向近似平坦，稳健重加权的残差不对称会让
-// 拟合沿谷底缓慢漂移（实测 r 0.21→0.25、c 随之下移 ~5 cm）；先验权重 8
-// 时漂移被阻尼到 ~1/6，仍允许数据逐步修正真实半径。
+// 半径先验权重：(Cx,r) 弱方向近似平坦，先验钉住谷底漂移；首次拟合用
+// 强先验锚定设备参数 0.21 m，排除短弧浅分支。
 constexpr double kCenterPriorWeight = 8.0;
-// 第十三轮：首次拟合的半径先验权重。部分弧的几何代价在 (Cx,r) 弱方向
-// 近似平坦，±0.61 rad 弧上 (2.37,0.26) 与真值 (2.8,0.21) 的拟合残差几乎
-// 相同；先验只有 3 时第一次拟合可能落入浅分支并被"直接采纳"，之后
-// Cx/r 先验追着错误分支跑（实测 r 0.226→0.26 漂移、c 锁死在 2.37）。
-// 首次拟合把 r 钉在已知设备参数 0.21（权重 12：错误分支 r=0.26 的惩罚
-// 0.03 ≫ 数据残差 ~0.002），错误分支在构造上被排除；后续拟合恢复
-// 弱先验，数据可逐步修正真实半径。
 constexpr double kFirstRadiusPriorWeight = 12.0;
 constexpr double kPhaseTol = 0.35;      // rad，槽位关联歧义门限（≈0.9·π/N，N=4）
 constexpr double kOmegaDriftPrior = 0.1;// rad/s，未建模角速度漂移先验
-// 第十三轮：未收敛期引导 ω 的偏差尺度。引导 ω 来自法线角速率，实测比
-// 真值低 ~22%（第五轮）；偏差随 gap 累积（0.6 s ≈0.26 rad），残差刚过门
-// 时可靠样本饿死、回归段永远凑不满 8 条（实测 seed 21 场景）。把引导
-// 偏差纳入关联置信度尺度：槽位选择仍正确（偏差 < 槽位歧义门），只是
-// 权重随 gap 合理衰减；模型收敛后（has_theta_）该项为 0。
+// 未收敛期引导 ω（yaw 速率中位数，比真值低 ~22%）的偏差尺度：
+// 纳入关联置信度（槽位选择仍正确），收敛后该项为 0。
 constexpr double kGuideBiasOmega = 0.3;  // rad/s
 constexpr double kHoldMax = 1.0;        // s，模型外推硬上限（与整车保持超时同源）
 constexpr double kForwardSigma = 3.0;   // 前向预测验证的 σ 倍数
@@ -126,7 +92,7 @@ class Model {
  public:
   Model() = default;
 
-  // N 从当前车辆模型配置读入（lesson04 的 kPlateCount），不重复硬编码。
+  // 板数 N 由车辆模型配置读入。
   void set_plate_count(int n) { plate_count_ = n > 0 ? n : 4; }
   int plate_count() const { return plate_count_; }
 
@@ -145,11 +111,9 @@ class Model {
 
   // 最近一次 refit 的全部门限是否通过。
   bool valid() const { return valid_; }
-  // 最近一次 refit 的失败原因（0=通过；诊断用，不参与控制）。
+  // 最近一次 refit 的失败原因（诊断用）。
   int fail_reason() const { return fail_reason_; }
-  // 最近一次 add 的观测是否被接受为可靠样本（槽位关联 + 权重门）。
-  // 第十轮：可信度状态机的证据计数改用它（统一模型的接受证据），
-  // 不再依赖同板 EKF 的接受计数——EKF 发散时 RM 证据仍然积累。
+  // 最近一次 add 的观测是否被接受为可靠样本（可信度状态机的证据）。
   bool accepted_last_add() const { return accepted_last_add_; }
 
 
@@ -171,15 +135,13 @@ class Model {
   double radius_sigma() const { return radius_sigma_; }
   double residual_rms() const { return residual_rms_; }
 
-  // 统一车辆相位（持久锚点外推，跨 refit 连续，不再随窗口首样本跳变）。
+  // 统一车辆相位（持久锚点外推，跨 refit 连续）。
   double theta_now() const { return theta_ref_; }
 
-  // 统一车辆相位与圆心对应的参考时刻（最近可靠样本时刻）。
-  // 第十一轮：供上层把"圆心的时刻"与"相位/观测的时刻"统一到同一时间
-  // 基准（圆心 = 窗口平均，外推到图像时刻用同一 dt）。
+  // 相位/圆心对应的参考时刻（最近可靠样本），供上层统一时间基准。
   TimePoint ref_time() const { return last_rel_tp_; }
 
-  // 任意时刻的统一车辆相位：θ(t) = θ_ref + ω·Δt + ½α·Δt²。
+  // 任意时刻的相位：θ(t) = θ_ref + ω·Δt + ½α·Δt²。
   double theta_at(TimePoint now) const {
     if (!has_theta_) return 0.0;
     return theta_at_seconds(dt_seconds(now, last_rel_tp_));
@@ -254,10 +216,8 @@ class Model {
     accepted_last_add_ = false;
     const std::size_t n = window_.size();
 
-    // 第十三轮：有观测流入但拟合持续不过门超过 kStaleReanchorS——
-    // 旧相位基准（θ_ref/ω）与旧目标绑定，继续用它预测新目标样本必然
-    // 关联失败；丢弃基准与全部槽位赋值，窗口保留供圆拟合重新收敛，
-    // 下一轮 refit 从 k=0 重新锚定相位链。
+    // 换靶后旧相位基准会让新目标样本永远关联失败：失效超时则丢弃
+    // 相位基准与全部槽位赋值，窗口保留供圆拟合重新收敛。
     if (has_theta_ && !window_.empty() &&
         last_valid_tp_.time_since_epoch().count() != 0) {
       const double since_valid_s =
@@ -282,9 +242,7 @@ class Model {
     }
 
     // ---- 1) 圆拟合（位置几何，与槽位无关）----
-    //     加权 Kåsa 代数种子 + 阻尼高斯牛顿精化，外层 IRLS 鲁棒重加权：
-    //     假检测（能量机关灯条等，位置偏差 0.5~0.9 m）按残差/MAD 尺度降权，
-    //     不允许污染圆心/半径估计与几何残差门（第十轮）。
+    //     法线种子 + 高斯牛顿精化；种子一致性自举权重剔除异簇/假检测。
     bool circle_ok = false;
     double rms = 1e9;
     if (n >= 3) {
@@ -293,24 +251,12 @@ class Model {
       double a11 = 0.0, a22 = 0.0, a33 = 0.0;
       bool geometric_fit_ok = false;
       for (int irls = 0; irls < 2; ++irls) {
-        // ---- 播种（第十三轮重构：热启动，Kåsa 不再参与）----
-        // 旧版 IRLS 每轮都用 Kåsa 重新播种：Kåsa 在短弧上偏向"镜像分支"
-        // （圆心落在相机与板之间，r 相同时残差同样小），第 1~3 轮把第 0 轮
-        // 法线种子的正确结果覆盖，镜像分支被采纳后 Cx/r 先验又把它锁死
-        // （实测 c 锁死在 2.37、r 漂到 0.26，真值 (2.8,0.21)）。
-        // 现改为：首轮 = 法线种子（无上一估计时）或上一已接受估计；
-        // 后续轮 = 上一轮 GN 结果热启动。Kåsa 的代数种子完全移除。
+        // 播种：首轮 = 法线种子（Kåsa 在短弧上偏向镜像分支，已移除）；
+        // 后续轮 = 上一轮 GN 结果热启动。
         if (irls == 0) {
-          // 法线种子（第十轮建立，第十三轮修符号 + 每次 refit 都用）：
-          // 板位置 p = C + r·u(yaw)（u(yaw)=板外法线=板方向），故
-          // C = p − r·u(yaw)。旧版写成 p + r·u(yaw)（种子偏差 ≈2r）；且
-          // 只在首次拟合使用、之后用上一圆心热启动——换靶时旧圆心恰在
-          // 新目标"镜像分支"一侧，GN 从旧圆心一步落入镜像（实测换靶后
-          // 圆心卡死在旧值）。法线种子直接由当前观测估计真值圆心，天然
-          // 落在正确分支，且 O(n) 廉价，故每轮 refit 都用作首轮种子。
-          // 中位数稳健。
-          // 只用最近 kSeedSamples 条样本（多数簇更快切换：换靶后新目标
-          // ≈2.2 s 即占多数，而不是整个 60 条窗口的 ≈6.7 s）。
+          // 法线种子：p = C + R·u(yaw) ⇒ C = p − R·u(yaw)，中位数稳健；
+          // 直接由当前观测估计圆心，天然落在正确分支。
+          // 只用最近 kSeedSamples 条：换靶后新簇更快占多数。
           const std::size_t seed_n = std::min<std::size_t>(n, kSeedSamples);
           std::vector<double> cxs, cys;
           cxs.reserve(seed_n); cys.reserve(seed_n);
@@ -323,20 +269,14 @@ class Model {
           cx = cxs[cxs.size() / 2];
           cy = cys[cys.size() / 2];
           cr = has_center_ ? radius_ : 0.21;
-          // 权重自举（第十三轮）：按"与种子圆的几何距离"初始化 IRLS 权重。
-          // 全 1 起步时，混簇数据（换靶：旧目标样本仍在窗口）的第一次拟合
-          // 是两簇的折中垃圾，MAD 尺度被撑到 ~1.5 m，Huber 重加权永不触发，
-          // 每轮拟合都失败（实测换靶后圆心卡死）。种子是多数簇的中位数，
-          // 距种子圆 >0.2 m 的样本（异簇/坏样本）直接 0 权重起步，
-          // ≤0.05 m（≈6σ_pos）保持 1，中间线性过渡。
+          // 种子一致性自举权重：全 1 起步时混簇数据的第一次拟合会把
+          // 残差尺度撑大、重加权失效；距种子圆过远的样本直接 0 权重。
           for (std::size_t k = 0; k < n; ++k) {
             const double dist =
                 std::hypot(window_[k].x - cx, window_[k].y - cy);
             const double d = std::abs(dist - cr);
-            // 硬门：距种子圆 >0.06 m（≈7σ_pos）判异簇/假检测直接置 0；
-            // 物理守卫：距圆心 < r/2 的点不可能是圆周上的板（假检测落在
-            // 圆心附近时旧线性过渡会保留 ~0.2 权重，实测把 r 从 0.21 拉
-            // 到 0.157）。
+            // 距种子圆 >0.06 m（≈7σ_pos）或距圆心 <r/2 的点不可能是
+            // 圆周上的板，置 0。
             wc[k] = (d <= 0.06 && dist >= 0.5 * cr) ? 1.0 : 0.0;
           }
         }
@@ -363,22 +303,15 @@ class Model {
             jt_e[2] += wc[k] * gr * e;
           }
           jt_j[1][0] = jt_j[0][1]; jt_j[2][0] = jt_j[0][2]; jt_j[2][1] = jt_j[1][2];
-          // 连续时间估计先验（第十轮）：向上一帧已接受估计加 Tikhonov 项。
-          // 部分弧上 (Cx,r) 弱可观测，纯数据拟合会滑向大圆退化解；
-          // 先验既防漂移又不把半径钉死（真实变化按 ~40/43 每轮收敛）。
-          // 半径先验恒开：首次拟合锚在已知设备参数 0.21 m（D004 实测），
-          // 且用强权重钉住（防部分弧浅分支）；已收敛后恢复弱先验，
-          // 数据可逐步修正真实半径（第十三轮）。
+          // 半径先验：首次拟合用强权重锚定设备参数 0.21 m（排除短弧
+          // 浅分支），之后恢复弱先验由数据修正。
           const double r_prior_w =
               has_center_ ? kCenterPriorWeight : kFirstRadiusPriorWeight;
           const double r_prior_target = has_center_ ? radius_ : 0.21;
           jt_e[2] += r_prior_w * (cr - r_prior_target);
           jt_j[2][2] += r_prior_w;
-          // 第十三轮：移除 Cx/Cy 先验。先验把拟合钉在旧圆心附近，换靶时
-          // （新圆心跳变 > kCenterReinitJump）拟合被先验拖在中间态、残差
-          // 超门、永远不被采纳，圆心卡死（实测换靶后 c 停在旧圆心）。
-          // 连续性改由"采纳 vs 限步长平滑"承担；大圆退化由 r 先验挡住、
-          // 镜像分支由物理守卫挡住，Cx 先验已无必要。
+          // Cx/Cy 不加先验：连续性由"采纳 vs 限步长平滑"承担，换靶时
+          // 先验会把拟合拖在中间态导致圆心卡死。
           // 阻尼只保证数值良态。
           const double damp =
               1e-4 * (jt_j[0][0] + jt_j[1][1] + jt_j[2][2]) / 3.0;
@@ -406,11 +339,8 @@ class Model {
           if (dx0 * dx0 + dy0 * dy0 + dr0 * dr0 < 1e-14) break;
         }
         geometric_fit_ok = true;
-        // 第十三轮：圆拟合的 MAD/Huber 重加权移除——种子一致性自举权重
-        // （距种子圆 >0.2 m 置 0）已经完成异簇/坏样本剔除；MAD 重加权对
-        // 残差大的外侧弧样本持续降权，等效于弧段变窄，拟合沿 (Cx,r) 谷底
-        // 缓慢漂向浅分支（实测 r 0.21→0.26、c 下移 ~5 cm）。权重固定后
-        // 几何 LS 无偏，r 停在真值附近。
+        // 自举权重固定，不再做 MAD 重加权（会等效于弧段变窄、拟合沿
+        // (Cx,r) 谷底漂移）。
       }
       if (geometric_fit_ok) {
         // 加权残差 RMS（门控与不确定度都用鲁棒权重）。
@@ -447,9 +377,7 @@ class Model {
         }
         rms = std::sqrt(sum2 / w_sum);
         const double center_range = std::sqrt(cx * cx + cy * cy + cz * cz);
-        // 第十三轮：镜像分支物理守卫——相机（原点）在车辆圆外，圆心到
-        // 相机的水平距离必然大于最近观测板到相机的水平距离；镜像分支的
-        // 圆心落在相机与板之间，不满足此约束，在构造上排除。
+        // 镜像分支物理守卫：相机在车外，圆心水平距离必然 ≥ 最近板。
         double min_plate_range = 1e18;
         for (std::size_t k = 0; k < n; ++k) {
           if (wc[k] < 0.5) continue;
@@ -475,9 +403,7 @@ class Model {
           }
           if (a_max - a_min < kWindowArc) fail_reason_ = 29;
           if (a_max - a_min >= kWindowArc) {
-            // 连续时间估计：初始收敛/目标切换（拟合与当前估计差超
-            // kCenterReinitJump）直接采用；否则限步长平滑——窗口更新
-            // 不产生跳变，也不拖慢初始收敛（第十轮）。
+            // 连续时间估计：换靶/初始收敛直接采用；否则限步长平滑。
             const Eigen::Vector3d fit_center(cx, cy, cz);
             if (!has_center_ ||
                 (fit_center - center_).norm() > kCenterReinitJump) {
@@ -504,12 +430,9 @@ class Model {
     }
 
     // ---- 2) 槽位关联（预测式，统一车辆相位）----
-    //     已赋值样本保持赋值（相位链稳定）；新样本按链式/持久锚点预测选择
-    //     槽位 k：θ_obs = φ_obs − k·2π/N，k 使 |wrap(θ_obs−θ_pred)| 最小。
-    //     模型未收敛时链式预测用"法线角变化率中位数"引导——法线角速率有
-    //     系统偏差（第五轮），不能进 ω 回归，但偏差 22% 在 0.2 s 关联间隔上
-    //     只有 ~0.09 rad，足够正确选槽位；否则 ω=0 的链式预测在稀疏观测
-    //     间隔上误差超关联门，可靠样本饿死，回归永远无法起步（第十轮）。
+    //     新样本按链式预测选槽位 k：θ_obs = φ_obs − k·2π/N。未收敛时用
+    //     yaw 速率中位数引导预测（偏差 ~22% 仍足够选槽位，但只用于
+    //     引导、不进 ω 回归）。
     double omega_guide = 0.0;
     if (!has_theta_) {
       std::vector<double> rates;
@@ -552,10 +475,7 @@ class Model {
               std::pow((has_theta_ ? 0.0 : kGuideBiasOmega) * smp.gap_s, 2));
           smp.weight = base_weight(smp, smp.assoc_resid, range, phi,
                                    assoc_sigma);
-          // 圆一致性门（第十三轮）：异簇样本（换靶后旧模型圆心下的新目标
-          // 观测）即使槽位链式自洽也不得进入回归——否则相位链追着自己的
-          // 预测走（φ 恒定也能被 k* 吸收成连续链），模型对错误圆心"自洽
-          // 收敛"。
+          // 圆一致性门：异簇样本即使槽位链式自洽也不得进入回归。
           const double circle_res =
               std::abs(std::hypot(smp.x - center_.x(), smp.y - center_.y()) -
                        radius_);
@@ -593,7 +513,7 @@ class Model {
               std::pow(omega_sigma_eff * gap_s, 2) +
               std::pow((has_theta_ ? 0.0 : kGuideBiasOmega) * gap_s, 2));
           double w = base_weight(smp, smp.assoc_resid, range, phi, assoc_sigma);
-          // 圆一致性门（第十三轮，同上）：异簇观测不进回归。
+          // 圆一致性门（同上）。
           const double circle_res =
               std::abs(std::hypot(smp.x - center_.x(), smp.y - center_.y()) -
                        radius_);
@@ -625,7 +545,7 @@ class Model {
     if (idx.size() < kMinSamples) { fail_reason_ = 5; return; }
 
     // ---- 4) 加权最小二乘：θ = θ0 + ω·τ + ½α·τ²，τ = t − t_anchor ----
-    //     α 带岭先验（数据不足时自动趋 0）；一次鲁棒重加权抑制假检测。
+    //     α 带岭先验（数据不足时自动趋 0）。
     const double t_anchor = window_[idx.front()].t_s;
     const double span_s = window_[idx.back()].t_s - window_[idx.front()].t_s;
     if (!(span_s > 0.0)) { fail_reason_ = 13; return; }
@@ -687,9 +607,7 @@ class Model {
 
     if (!fit_line(false)) return;
 
-    // 基线一致性（第十轮）：早期圆心不准/断链重锚可能给部分已赋值样本
-    // 留下 ±槽位 的相位基准偏移；以持久锚点（已验证的 θ_ref/ω）为准，
-    // 把偏移整槽位吸收掉，避免污染 θ_ref 造成相位跳变。
+    // 基线一致性：以持久锚点为准，把已赋值样本的整槽位基准偏移吸收掉。
     if (has_theta_) {
       bool changed = false;
       for (std::size_t k = 0; k < n; ++k) {
@@ -721,9 +639,7 @@ class Model {
       }
       if (any && !fit_line(false)) return;
     }
-    // 第十三轮：硬拒——重加权后的拟合仍有 |r| > 4σ 的样本（中段高杠杆
-    // 坏样本一次 Huber 降不干净，ω 会瞬时偏移），直接置 0 再拟合，
-    // 防止错误关联污染整段角速度估计。
+    // 硬拒：中段高杠杆坏样本一次降权不干净，|r| > 4σ 直接置 0 再拟合。
     {
       bool any = false;
       for (std::size_t j = 0; j < idx.size(); ++j) {
@@ -774,14 +690,12 @@ class Model {
     if (sigma_omega > kMaxOmegaSigma) { fail_reason_ = 11; return; }
 
     // ---- 5) 前向预测验证：留一法检验最近可靠样本 ----
-    //     不含该样本的拟合必须能在 3σ 内预测它——只看整体残差不够。
     if (idx.size() >= kMinSamples + 1) {
       const bool loo_ok = fit_line(true);
       const double loo_pred =
           fit_b0 + fit_b1 * (window_[idx.back()].t_s - t_anchor) +
           0.5 * fit_b2 * std::pow(window_[idx.back()].t_s - t_anchor, 2);
-      // 容差 = 模型预测 σ × 留出样本自身的关联噪声 σ：留出样本的预测误差
-      // 含其自身测量/关联噪声，只用 σ_res 会把正常噪声判成模型断裂。
+      // 容差含留出样本自身的关联噪声。
       const double assoc_sigma_last = std::sqrt(
           kAssocSigma * kAssocSigma +
           std::pow(omega_sigma_eff * window_[idx.back()].gap_s, 2));
@@ -792,12 +706,12 @@ class Model {
         fail_reason_ = 12;
         return;
       }
-      // LOO 覆盖了全量拟合参数：重新拟合，保证输出用全量数据。
+      // 重新拟合，输出用全量数据。
       if (!fit_line(false)) return;
     }
 
     // ---- 6) 接受：更新持久状态 ----
-    //     锚点 = 最近可靠样本（θ 连续，跨 refit 稳定；不再是窗口首样本）。
+    //     锚点 = 最近可靠样本（θ 跨 refit 连续）。
     const Sample& last_rel = window_[idx.back()];
     theta_ref_ = fit_b0 + fit_b1 * (last_rel.t_s - t_anchor) +
                  0.5 * fit_b2 * std::pow(last_rel.t_s - t_anchor, 2);
@@ -810,21 +724,17 @@ class Model {
     theta_sigma_ = sigma_theta;
     alpha_sigma_ = sigma_alpha;
     has_theta_ = true;
-    // 有界外推：相位不确定度按 σ_θ(t)=σ_θ0+σ_ω·t（+½σ_α·t²）增长，
-    // 接近槽位关联歧义门限前的时间即有效期；上限 kHoldMax。
+    // 有界外推：相位不确定度增长到槽位歧义门限前的时间即有效期。
     {
       const double tol = std::max(kPhaseTol - kAssocSigma - sigma_theta, 0.05);
       double h = tol / (sigma_omega + kOmegaDriftPrior);
       h = tol / (sigma_omega + kOmegaDriftPrior + 0.5 * sigma_alpha * h);
       hold_s_ = std::clamp(h, 0.0, kHoldMax);
     }
-    // 有效性锁存（第十轮）：valid_ 表示"存在已验证拟合且仍在有效期"，
-    // 单次 refit 失败不清除——预测是否可用由 predict_ok 的时界
-    // （hold_s_，不确定度决定）统一判定，避免稀疏观测下单帧拟合失败
-    // 造成 valid 反复翻转（旧版 λ/接管/开火都因此断续）。
+    // 有效性锁存：单次 refit 失败不清除，预测可用性由 predict_ok 时界统一判定。
     if (circle_ok) {
       valid_ = true;
-      last_valid_tp_ = last_rel_tp_;  // 第十三轮：失效重锚定计时
+      last_valid_tp_ = last_rel_tp_;  // 失效重锚定计时
     }
   }
 
