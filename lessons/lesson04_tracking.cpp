@@ -1266,6 +1266,13 @@ std::optional<Target> lesson04_tracking(
     return vt;
   }
 
+  // 4.5 整车模型接管：旋转靶时输出整车状态（含选板所需 yaw/omega/半径），
+  //     跳过单板 CA 的可视化预测（换板期间单板预测框是垃圾）。
+  if (auto vt = vehicle_target(state.vehicle, timestamp)) {
+    if (kDebugPrint) print_vehicle_debug(state.vehicle);
+    return vt;
+  }
+
   // 5. n ms 预测：p_pred = p_now + v * n，必须在世界系做。
   // n 默认 250 ms，由 TrackingState::prediction_horizon 提供，可运行时修改。
   state.has_prediction = false;
