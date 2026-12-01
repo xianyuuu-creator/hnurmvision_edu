@@ -62,7 +62,8 @@ constexpr double kVehicleMahalanobisGate = 13.3;      // 卡方(4, 99%)，硬门
 // 0.15m 有 4 倍以上裕量；能量机关灯条等假目标（实测位置偏差 0.5~0.9m）
 // 被确定性排除，不再经由 P 膨胀的马氏门漏进滤波器。
 constexpr double kVehiclePosGate = 0.15;              // m
-constexpr double kVehicleInitYawDelta = 0.5;          // rad，两帧同板判定的最大朝向差
+// 第十三轮：kVehicleInitYawDelta（固定 0.5 rad）废弃——dt 感知门见
+// vehicle_observe 初始化路径（|Δyaw| ≤ ω_max·dt + 3σ_yaw，且 dt ≥ 0.02 s）。
 constexpr double kVehicleMaxRejections = 15;          // 连续拒观测超限 → 重新初始化
 // 原 kVehicleActiveOmega / kVehicleActiveUpdates / kVehicleActiveOmegaVar
 // 已迁移到 include/vehicle_assoc.hpp（数值不变），由可信度状态机使用。
@@ -535,16 +536,32 @@ void vehicle_observe(VehicleFilter& vehicle, const Observation& observation,
     vehicle.last_obs_time = timestamp;
     return;
   }
+  // 第十三轮：初始化两帧判据改为 dt 感知。固定 0.5 rad 门在相邻帧
+  // （dt≈0.036 s）允许 13.9 rad/s 的假转速通过（假检测对把 EKF ω 初始化
+  // 成发散值，实机实测 5.77 rad/s）；同帧双板 dt≈0 还会产生 0/0 的 NaN
+  // ω0。改用与跨帧关联门同形：|Δyaw| ≤ ω_max·dt + 3σ_yaw，并要求最小
+  // 时间间隔；ω0 再按 ω_max 物理上限截断。
+  constexpr double kMinInitDt = 0.02;  // s，同帧/近帧观测不初始化
+  const double init_yaw_tol =
+      vehicle_assoc::kMaxExpectedOmega * dt + 3.0 * kVehicleYawMeasSigma;
+  if (dt < kMinInitDt) {
+    if (diag) diag->phase = 2;
+    vehicle.last_obs_yaw = observation.world_yaw;
+    vehicle.last_obs_time = timestamp;
+    return;
+  }
   if (std::abs(wrap_pi(observation.world_yaw - vehicle.last_obs_yaw)) >
-      kVehicleInitYawDelta) {
+      init_yaw_tol) {
     // 两帧之间换了板：把当前观测当作新的第一帧，等下一帧同板再初始化。
     if (diag) diag->phase = 2;
     vehicle.last_obs_yaw = observation.world_yaw;
     vehicle.last_obs_time = timestamp;
     return;
   }
-  const double omega0 =
+  const double omega0_raw =
       wrap_pi(observation.world_yaw - vehicle.last_obs_yaw) / dt;
+  const double omega0 = std::clamp(omega0_raw, -vehicle_assoc::kMaxExpectedOmega,
+                                   vehicle_assoc::kMaxExpectedOmega);
   const double theta0 = observation.world_yaw;
   const Eigen::Vector3d u0 = plate_direction(theta0);
   vehicle.x << observation.p_world - kVehicleRadius * u0, 0.0, 0.0, 0.0,
@@ -1140,13 +1157,30 @@ std::optional<Target> lesson04_tracking(
                                 obs_diag.accepted || rm_accepted,
                                 state.vehicle.rotation.valid(), rm_predict_ok);
   }
+  // 第十二轮：模型选择（每帧执行，含无观测帧）——按整车角速度 + 迟滞在
+  // CA（平移/静止）与 RM（旋转）两个独立分支间选择；RM 可靠性过期后
+  // 立即退出旋转分支，不再使用过期预测。ω 优先用 RM 的位置角回归值
+  // （无系统偏差），RM 未可靠前用 EKF 的 ω 作过渡估计。
+  {
+    const bool rm_ready = state.vehicle.rotation.predict_ok(timestamp);
+    const double omega_sel =
+        rm_ready ? state.vehicle.rotation.omega() : state.vehicle.x(7);
+    state.model_selector.update(omega_sel, rm_ready);
+  }
   vehicle_assoc::store_prev_frame(state.vehicle, assoc_obs, timestamp);
 
+  // 第十二轮：CA/RM 两个独立预测分支。模型选择器决定本帧走哪条分支：
+  // RM 模式才允许整车模型接管输出；CA 模式（平移/静止）直接使用 CA 输出，
+  // 整车模型的状态估计/预测不参与、不污染 CA 路径。
+  const bool rm_mode =
+      state.model_selector.mode() == training::model_selector::Mode::RM;
   if (observations.empty()) {
     mark_missed(state, timestamp);
-    if (auto vt = vehicle_target(state.vehicle, timestamp)) {
-      vt->fresh_observation = assoc.has_link;  // 无观测帧，必然为 false
-      return vt;
+    if (rm_mode) {
+      if (auto vt = vehicle_target(state.vehicle, timestamp)) {
+        vt->fresh_observation = assoc.has_link;  // 无观测帧，必然为 false
+        return vt;
+      }
     }
     return hold_target(state, timestamp);
   }
@@ -1161,9 +1195,11 @@ std::optional<Target> lesson04_tracking(
       choose_observation(observations, state, prediction_dt);
   if (!selected) {
     mark_missed(state, timestamp);
-    if (auto vt = vehicle_target(state.vehicle, timestamp)) {
-      vt->fresh_observation = assoc.has_link;
-      return vt;
+    if (rm_mode) {
+      if (auto vt = vehicle_target(state.vehicle, timestamp)) {
+        vt->fresh_observation = assoc.has_link;
+        return vt;
+      }
     }
     return hold_target(state, timestamp);
   }
@@ -1257,13 +1293,16 @@ std::optional<Target> lesson04_tracking(
   target.fresh_observation = true;  // 刚用新观测更新
   target.vehicle_trust = static_cast<int>(state.vehicle.trust);
 
-  // 4.5 整车模型接管：旋转靶时输出整车状态（含选板所需 yaw/omega/半径）。
-  //     预测框也换用整车预测（命中时刻最正对枪口的那块板），不再跳过。
-  if (auto vt = vehicle_target(state.vehicle, timestamp)) {
-    vt->fresh_observation = assoc.has_link;
-    draw_vehicle_prediction(state, *vt, observation, q, calibration);
-    if (kDebugPrint) print_vehicle_debug(state.vehicle, state);
-    return vt;
+  // 4.5 整车模型接管（仅 RM 分支）：旋转靶时输出整车状态
+  //     （含选板所需 yaw/omega/半径），预测框也换用整车预测
+  //     （命中时刻最正对枪口的那块板），不再跳过。
+  if (rm_mode) {
+    if (auto vt = vehicle_target(state.vehicle, timestamp)) {
+      vt->fresh_observation = assoc.has_link;
+      draw_vehicle_prediction(state, *vt, observation, q, calibration);
+      if (kDebugPrint) print_vehicle_debug(state.vehicle, state);
+      return vt;
+    }
   }
 
   // 5. n ms 预测：p_pred = p_now + v * n，必须在世界系做。

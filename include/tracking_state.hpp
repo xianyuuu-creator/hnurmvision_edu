@@ -1,5 +1,6 @@
 #pragma once
 
+#include "model_selector.hpp"
 #include "rotation_model.hpp"
 #include "types.hpp"
 
@@ -136,6 +137,11 @@ struct TrackingState {
 
   // --- 整车滤波器（旋转靶）；独立于上面的单板 CA，不随 reset() 清空 ---
   VehicleFilter vehicle;
+
+  // --- 第十二轮：模型选择器（按整车角速度 + 迟滞选择 CA/RM 预测分支）---
+  // 只决定本帧输出走哪条分支；CA 与整车模型的状态各自独立维护，
+  // 选择器不修改任何滤波器状态。
+  model_selector::Selector model_selector;
 
   // --- 250 ms 预测可视化 ---
   // 预测时间 n（秒）。默认 0.25 s = 250 ms；可以在 main/config 里改成变量。
