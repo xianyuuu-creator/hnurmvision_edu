@@ -47,7 +47,9 @@ pub fn spawn(commands: &mut Commands, assets: &AssetServer, c: &TrainingConfig) 
     let specs = [INFANTRY_THREE_CONFIG, INFANTRY_FOUR_CONFIG, SENTINEL_ROBOT_TWO_CONFIG];
     let names = ["STATIC_3", "TRANSLATING_4", "ROTATING_2"];
     for kind in 0..3 {
-        let center = Vec3::new(c.targets_x, c.targets_y, (kind as f32 - 1.0)*c.lane_spacing);
+        // 每台靶车沿 observer +x 方向按各自距离摆放（近/中/远测试改 config.toml）。
+        let target_x = c.observer[0] + c.targets_distance[kind];
+        let center = Vec3::new(target_x, c.targets_y, (kind as f32 - 1.0)*c.lane_spacing);
         commands.spawn((
             Name::new(names[kind]), TrainingTarget { kind, center },
             WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset("vehicle.glb"))),

@@ -1,8 +1,10 @@
 #include "io_context.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <thread>
+#include <vector>
 
 #include <opencv2/imgproc.hpp>
 
@@ -10,6 +12,9 @@ namespace training::io {
 namespace {
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kRadToDeg = 180.0 / kPi;
+// 姿态匹配的最大时间差（秒）：图像与 IMU 正常错位 ≤2 帧 ≈ 0.07s @26-30Hz，
+// 0.1s 覆盖 3 帧，超过即认为姿态过期、本帧不作处理。
+constexpr double kMaxVisionAgeS = 0.1;
 }  // namespace
 
 void IoContext::open() {
@@ -31,14 +36,31 @@ void IoContext::open() {
   vision_sub = node->create_subscription<hnurm_interfaces::msg::VisionRecvData>(
       "/vision_receive_data", sensor_qos,
       [this](hnurm_interfaces::msg::VisionRecvData::SharedPtr msg) {
-        latest_vision = *msg;
+        // 姿态历史（时间同步修复）：按 header.stamp 升序插入，固定容量。
+        // 消息几乎总按序到达；乱序时插入仍保持有序，匹配逻辑不受影响。
+        VisionSample sample;
+        sample.stamp = rclcpp::Time(msg->header.stamp);
+        sample.msg = *msg;
+        const double yaw = msg->yaw * kDegToRad;
+        const double pitch = -msg->pitch * kDegToRad;  // 接口 pitch 方向相反
+        const double roll = msg->roll * kDegToRad;
+        sample.q = training::vision_sync::pose_from_yxz(yaw, pitch, roll);
+        auto pos = std::lower_bound(
+            vision_history.begin(), vision_history.end(), sample.stamp,
+            [](const VisionSample& s, const rclcpp::Time& t) {
+              return s.stamp < t;
+            });
+        vision_history.insert(pos, std::move(sample));
+        while (vision_history.size() > kVisionHistorySize) {
+          vision_history.pop_front();
+        }
       });
 }
 
 std::optional<SensorData> IoContext::read() {
   rclcpp::spin_some(node);
 
-  if (!latest_image || !latest_vision) {
+  if (!latest_image || vision_history.empty()) {
     // 没有新数据时让出 CPU，否则主循环会空转占满一个核。
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     return std::nullopt;
@@ -55,7 +77,28 @@ std::optional<SensorData> IoContext::read() {
       (now_ros_time - image_ros_time).nanoseconds());
   data.timestamp = Clock::now() - age;
 
-  data.bullet_speed = latest_vision->bullet_speed.data;
+  // 时间同步（修复 C10 世界坐标漂移）：图像与 VisionRecvData 都带仿真器
+  // 时钟的时间戳，直接以秒为单位匹配；按图像采集时刻在姿态历史中
+  // 精确命中 / SLERP 插值 / 最近样本（受 kMaxVisionAgeS 约束）。
+  // 禁止使用独立回调的最新姿态值。
+  std::vector<vision_sync::Sample> samples;
+  samples.reserve(vision_history.size());
+  for (const VisionSample& s : vision_history) {
+    samples.push_back({s.stamp.seconds(), s.q});
+  }
+  std::size_t matched_index = 0;
+  if (!vision_sync::match_pose(samples, image_ros_time.seconds(),
+                               kMaxVisionAgeS, &data.imu_q, &matched_index)) {
+    // 姿态不可用（历史为空或全部过期）：本帧不作处理，等新姿态到达。
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return std::nullopt;
+  }
+  data.bullet_speed =
+      vision_history[matched_index].msg.bullet_speed.data;
+  // 与图像时刻匹配的云台自身角度（诊断用，命令同参考系）。
+  data.gimbal_yaw_rad = vision_history[matched_index].msg.yaw * kDegToRad;
+  data.gimbal_pitch_rad =
+      -vision_history[matched_index].msg.pitch * kDegToRad;
 
   // 仿真器发布 rgb8；step 是每一行的字节数，用它构造可以兼容行末填充。
   const cv::Mat rgb(image_msg.height, image_msg.width, CV_8UC3,
@@ -65,18 +108,6 @@ std::optional<SensorData> IoContext::read() {
   } else {
     cv::cvtColor(rgb, data.image, cv::COLOR_RGB2BGR);
   }
-
-  // 仿真接口的 roll/pitch/yaw 是 YXZ 欧拉角：yaw 绕 Y、pitch 绕 X、roll 绕 Z。
-  // 接口中的 pitch 方向与 Eigen 的右手旋转相反，所以这里取负号。
-  const double yaw = latest_vision->yaw * kDegToRad;
-  const double pitch = -latest_vision->pitch * kDegToRad;
-  const double roll = latest_vision->roll * kDegToRad;
-  const Eigen::AngleAxisd yaw_rotation(yaw, Eigen::Vector3d::UnitY());
-  const Eigen::AngleAxisd pitch_rotation(pitch, Eigen::Vector3d::UnitX());
-  const Eigen::AngleAxisd roll_rotation(roll, Eigen::Vector3d::UnitZ());
-  data.imu_q =
-      Eigen::Quaterniond(yaw_rotation * pitch_rotation * roll_rotation);
-  data.imu_q.normalize();
 
   // 一帧只处理一次；下一帧到来前 read() 返回 nullopt。
   latest_image.reset();
@@ -94,7 +125,8 @@ void IoContext::write(const Command& command) {
   const bool valid_command =
       std::isfinite(command.yaw) && std::isfinite(command.pitch);
   const bool auto_aim =
-      latest_vision.has_value() && latest_vision->work_mode.data == 0;
+      !vision_history.empty() &&
+      vision_history.back().msg.work_mode.data == 0;
   const bool should_control = auto_aim && valid_command && command.control;
 
   if (!should_control) {
@@ -128,6 +160,7 @@ void IoContext::close() {
   image_sub.reset();
   vision_sub.reset();
   vision_pub.reset();
+  vision_history.clear();
   node.reset();
 
   if (rclcpp::ok()) {

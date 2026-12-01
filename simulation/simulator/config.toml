@@ -116,16 +116,22 @@ hit_debug = false # draw actual armor meshes, blocking bounds, sweeps and impact
 damage_per_hit = 10.0 # 教学计分值，不代表完整裁判系统规则；重启生效
 enabled = true
 observer = [-11.0, 0.01, 0.0]
-# 观察位到靶车 3 m（原来 6 m）。这个距离是由队伍自瞄的检测能力反推的，不是美术偏好：
+# 距离现在按靶车分别配置（见下方 targets_distance），默认仍为 3 m。
+# 原说明：观察位到靶车 3 m（原来 6 m）。这个距离是由队伍自瞄的检测能力反推的，不是美术偏好：
 # YOLOv5 的 score_threshold 固定 0.7，仿真渲染的装甲在 6 m 处只有 ~30 px，网络几乎不响应
 # （连续 2921 帧 armor_num=0）；4.5 m 仍有 99.9% 丢检，4 m 恢复 100% 检出但跟踪会 temp_lost，
 # 3 m 起连续 50 s 稳定锁死。原因见 docs 里对焦距的讨论——仿真 fx=1303.7，实车 ~1850。
-targets_x = -8.0
 targets_y = 0.0
 lane_spacing = 2.0
 # 只保留当前选中的靶车：另外两台被停放到场上空（视野外、弹道外）。
 # 三台车同时进画面是教室布局，真实比赛里自瞄一次只会面对一个敌人。
 solo_target = true
+# 每台靶车到观察位的距离（米），按 [静止靶, 平移靶, 旋转靶] 排列，重启生效。
+# 考核四项：静止近/静止远 共用静止靶（改第一项）、平移中/旋转中 用各自距离。
+# 示例：
+#   近=2.0 / 中=3.0 / 远=5.0：  targets_distance = [2.0, 3.0, 3.0]  然后静止靶改成 [5.0, 3.0, 3.0] 测远
+# 默认三台都是 3 m（与旧版一致）。
+targets_distance = [3.0, 3.0, 3.0]
 translation_amplitude = 0.5
 translation_period = 4.0
 rotation_speed = 2.0

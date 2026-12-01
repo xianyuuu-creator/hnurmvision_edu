@@ -1,10 +1,12 @@
 #include "lessons.hpp"
 #include "io_context.hpp"
+#include "recovery.hpp"
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <iostream>
 #include <optional>
 
 namespace {
@@ -19,6 +21,9 @@ int main(int argc, char** argv) {
   const auto calibration = training::load_calibration(config);
   training::io::IoContext devices{config};
   training::TrackingState tracking;
+  // 目标丢失恢复状态机：只在 lesson04 无目标输出时接管云台指令
+  // （短暂保持→有界搜索→安全退化），与正常跟踪路径互斥。
+  training::recovery::Controller recovery;
   devices.open();
 
   // 录屏版：训练窗口固定为 960x720 放在左上角，右侧留给仿真器。
@@ -28,6 +33,13 @@ int main(int argc, char** argv) {
     cv::resizeWindow("RoboMaster training", 960, 720);
     cv::moveWindow("RoboMaster training", 10, 10);
   }
+
+  // 占空比统计：FIRE 消息占比直接决定发/秒（仿真器 10 Hz 上限），
+  // 每 100 帧打印一次，用于验证"提高占空比"的改动是否生效。
+  static int stat_frames = 0;
+  static int stat_target = 0;
+  static int stat_control = 0;
+  static int stat_fire = 0;
 
   while (!interrupted) {
     auto input = devices.read();
@@ -75,13 +87,45 @@ int main(int argc, char** argv) {
 
       const auto target = training::lesson04_tracking(
           armors, input->timestamp, input->imu_q, calibration, tracking);
-      if (target)
-        command = training::lesson05_aiming(*target, input->timestamp,
-                                            input->bullet_speed);
+      if (target) {
+        command = training::lesson05_aiming(
+            *target, input->timestamp, input->bullet_speed,
+            input->gimbal_yaw_rad, input->gimbal_pitch_rad);
+        // 有目标：正常跟踪路径负责云台指令；recovery 推进"重新捕获的
+        // 连续确认"（REACQUIRE→TRACKING）。
+        recovery.update(true, input->timestamp);
+        // 搜索锚点只记录"新观测"对应的可信指向——目标丢失后的外推
+        // 保持结果（fresh_observation=false）不得覆盖锚点。
+        if (target->fresh_observation) {
+          recovery.note_trusted(command.yaw, command.pitch, input->timestamp);
+        }
+      } else {
+        // 无目标：恢复状态机接管指令。短暂丢失保持最后可信指向，
+        // 超时后有界搜索，搜索失败安全退化——不再让云台冻结在错误方向。
+        const auto& rc = recovery.update(false, input->timestamp);
+        if (rc.control) {
+          command.control = true;
+          command.shoot = false;
+          command.yaw = rc.yaw_rad;
+          command.pitch = rc.pitch_rad;
+        }
+      }
 
       // 每张图只发一条命令；没有新图时不发默认 LOST，避免空闲时 ~400 Hz
       // 的 LOST_TARGET 覆盖真实命令。放在画图前，避免可视化延迟开火。
       devices.write(command);
+
+      ++stat_frames;
+      if (target) ++stat_target;
+      if (command.control) ++stat_control;
+      if (command.shoot) ++stat_fire;
+      if (stat_frames % 100 == 0) {
+        const double total = static_cast<double>(stat_frames);
+        std::cout << "[duty] frames=" << stat_frames
+                  << " target=" << 100.0 * stat_target / total << "%"
+                  << " control=" << 100.0 * stat_control / total << "%"
+                  << " fire=" << 100.0 * stat_fire / total << "%\n";
+      }
 
       // 250 ms 预测框：和当前检测框不同颜色，方便录屏对比。
       if (tracking.has_prediction) {
