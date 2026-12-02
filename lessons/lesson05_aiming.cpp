@@ -1,5 +1,6 @@
 #include "lessons.hpp"
 #include "hit_solver.hpp"
+#include "plate_value.hpp"
 #include "takeover.hpp"
 
 #include <deque>
@@ -65,12 +66,13 @@ constexpr double kTwitchCooldown = 1.0;                 // s，两次导出最�
 
 struct TwitchEventLog {
   struct Frame {
-    double t_s = 0, fresh = 0, trust = 0, lambda = 0, rm_valid = 0;
+    double t_s = 0, fresh = 0, lambda = 0, rm_valid = 0;
     double rm_residual = 0, rm_omega = 0, rm_theta = 0;
     double ca_x = 0, ca_y = 0, ca_z = 0, rm_x = 0, rm_y = 0, rm_z = 0;
     double aim_x = 0, aim_y = 0, aim_z = 0;
     double pre_yaw = 0, pre_pitch = 0, post_yaw = 0, post_pitch = 0;
     double gim_yaw = 0, gim_pitch = 0;
+    double preview = 0, vb_minus_va = 0;
   };
   std::deque<Frame> ring;      // 最近 64 帧
   std::deque<Frame> pending;   // 触发后待补的 20 帧
@@ -126,27 +128,30 @@ struct TwitchEventLog {
     const std::string path = "/tmp/hnurm_diag/event_" + std::to_string(run_id) +
                              "_" + std::to_string(event_seq++) + ".csv";
     std::ofstream out(path);
-    out << "t_s,fresh,trust,lambda,rm_valid,rm_residual,rm_omega,rm_theta,"
+    out << "t_s,fresh,lambda,rm_valid,rm_residual,rm_omega,rm_theta,"
            "ca_x,ca_y,ca_z,rm_x,rm_y,rm_z,aim_x,aim_y,aim_z,"
-           "pre_yaw,pre_pitch,post_yaw,post_pitch,gim_yaw,gim_pitch\n";
+           "pre_yaw,pre_pitch,post_yaw,post_pitch,gim_yaw,gim_pitch,"
+           "preview,vb_minus_va\n";
     out << std::fixed << std::setprecision(6);
     for (const Frame& f : ring) {
-      out << f.t_s << ',' << f.fresh << ',' << f.trust << ',' << f.lambda << ','
+      out << f.t_s << ',' << f.fresh << ',' << f.lambda << ','
           << f.rm_valid << ',' << f.rm_residual << ',' << f.rm_omega << ','
           << f.rm_theta << ',' << f.ca_x << ',' << f.ca_y << ',' << f.ca_z
           << ',' << f.rm_x << ',' << f.rm_y << ',' << f.rm_z << ',' << f.aim_x
           << ',' << f.aim_y << ',' << f.aim_z << ',' << f.pre_yaw << ','
           << f.pre_pitch << ',' << f.post_yaw << ',' << f.post_pitch << ','
-          << f.gim_yaw << ',' << f.gim_pitch << '\n';
+          << f.gim_yaw << ',' << f.gim_pitch << ',' << f.preview << ','
+          << f.vb_minus_va << '\n';
     }
     for (const Frame& f : pending) {
-      out << f.t_s << ',' << f.fresh << ',' << f.trust << ',' << f.lambda << ','
+      out << f.t_s << ',' << f.fresh << ',' << f.lambda << ','
           << f.rm_valid << ',' << f.rm_residual << ',' << f.rm_omega << ','
           << f.rm_theta << ',' << f.ca_x << ',' << f.ca_y << ',' << f.ca_z
           << ',' << f.rm_x << ',' << f.rm_y << ',' << f.rm_z << ',' << f.aim_x
           << ',' << f.aim_y << ',' << f.aim_z << ',' << f.pre_yaw << ','
           << f.pre_pitch << ',' << f.post_yaw << ',' << f.post_pitch << ','
-          << f.gim_yaw << ',' << f.gim_pitch << '\n';
+          << f.gim_yaw << ',' << f.gim_pitch << ',' << f.preview << ','
+          << f.vb_minus_va << '\n';
     }
     std::cout << "[twitch] event dumped: " << path << "\n";
   }
@@ -243,10 +248,10 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   //     交点/入射角，选实际可命中的最正对板，并输出不确定度 aim_sigma。
   Eigen::Vector3d aim_rm = aim_ca;
   hit_solver::Result solved;
+  hit_solver::Input solve_in;
   // 命中板身份锁定（跨帧持久）：防止相邻帧在可命中板之间无理由横跳。
   static hit_solver::PlateLock rm_plate_lock;
   if (vehicle_mode) {
-    hit_solver::Input solve_in;
     solve_in.muzzle = muzzle_offset;  // 枪口在云台原点系的位置（只处理一次）
     solve_in.center = target.center;
     solve_in.center_velocity = target.center_velocity;
@@ -268,14 +273,64 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   //     爬升/衰减作为证据度量，输出为单模型真实板命中点（λ≥0.7 切入
   //     RM、<0.3 切回 CA，迟滞防抖），切换由限速器在控制层平滑。
   static takeover::Blender blender;
-  const double ca_rm_dist =
+  // PREVIEW（提前接管 B）期间 CA/RM 命中点偏离是"计划内提前转向"，不作
+  // 接管证据（模型健康仍由残差/圆心/ω 稳定门把关），防 Blender 把预瞄
+  // 误判为 RM 失稳。
+  static bool prev_pv_preview = false;
+  const double ca_rm_dist_raw =
       vehicle_mode && solved.ok ? (aim_rm - aim_ca).norm() : 0.0;
+  const double ca_rm_dist = prev_pv_preview ? 0.0 : ca_rm_dist_raw;
   const double lambda = blender.update(
       dt_frame, target.rm_valid, target.rm_predict_ok, target.center,
       target.omega, target.rm_residual, ca_rm_dist, target.fresh_observation);
   static bool rm_engaged = false;
   rm_engaged = vehicle_mode &&
                ((rm_engaged && lambda >= 0.3) || (!rm_engaged && lambda >= 0.7));
+
+  // 3c2. 双板前瞻预测与击打价值决策（RM 接管中）：A = 锁定板，
+  //      B = 下一槽位板，全部由 RM 状态推导、不依赖 B 被检测到。
+  //      ATTACK：沿袭现有选板解；收益/截止条件满足后提前接管 B。
+  //      PREVIEW：固定槽位解把云台提前转向 B 的命中点（开火被可行门
+  //      挡住），B 进入可击打窗口后转回 ATTACK。
+  static bool prev_rm_engaged = false;
+  static plate_value::DualPlateDecision plate_decision;
+  if (rm_engaged && !prev_rm_engaged) {
+    rm_plate_lock.reset();
+    plate_decision.reset();
+  }
+  prev_rm_engaged = rm_engaged;
+  if (rm_engaged && vehicle_mode) {
+    plate_value::Input pv_in;
+    pv_in.center = target.center;
+    pv_in.muzzle = muzzle_offset;
+    pv_in.theta_now = target.yaw;
+    pv_in.omega = target.omega;
+    pv_in.alpha = target.rm_alpha;
+    pv_in.radius = target.radius;
+    pv_in.plate_count = target.plate_count;
+    pv_in.sigma_center = target.rm_center_sigma;
+    pv_in.sigma_radius = target.rm_radius_sigma;
+    pv_in.sigma_theta = target.rm_theta_sigma;
+    pv_in.sigma_omega = target.rm_omega_sigma;
+    pv_in.bullet_speed = bullet_speed;
+    pv_in.latency = solve_in.latency;
+    pv_in.locked_slot = rm_plate_lock.slot;
+    // 云台反馈角是命令参考系（bearing + kYawFrameOffset），转回世界方位。
+    pv_in.gimbal_bearing_rad = gimbal_yaw_rad - kYawFrameOffset;
+    const plate_value::DualPlateDecision::Phase pv_phase =
+        plate_decision.update(pv_in);
+    if (pv_phase == plate_value::DualPlateDecision::Phase::PREVIEW) {
+      const hit_solver::Result pinned =
+          hit_solver::solve_slot(solve_in, plate_decision.target_slot());
+      if (pinned.ok) {
+        solved = pinned;
+        aim_rm = pinned.aim_point;
+        rm_plate_lock.slot = plate_decision.target_slot();
+      }
+    }
+    prev_pv_preview = pv_phase == plate_value::DualPlateDecision::Phase::PREVIEW;
+  }
+
   Eigen::Vector3d p_aim = aim_ca;
   // RM 接管时俯仰角/飞行时间必须用同一解算结果（混用 CA 的 t_flight
   // 会使旋转靶垂直方向系统性偏弹）。
@@ -378,7 +433,6 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     TwitchEventLog::Frame fr;
     fr.t_s = twitch_log().t_of(timestamp);
     fr.fresh = target.fresh_observation ? 1.0 : 0.0;
-    fr.trust = target.vehicle_trust;
     fr.lambda = lambda;
     fr.rm_valid = target.rm_valid ? 1.0 : 0.0;
     fr.rm_residual = target.rm_residual;
@@ -393,6 +447,11 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     fr.post_pitch = command.pitch;
     fr.gim_yaw = gimbal_yaw_rad;
     fr.gim_pitch = gimbal_pitch_rad;
+    fr.preview =
+        plate_decision.phase() == plate_value::DualPlateDecision::Phase::PREVIEW
+            ? 1.0
+            : 0.0;
+    fr.vb_minus_va = plate_decision.last_margin();
     twitch_log().push(fr);
   }
 

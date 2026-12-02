@@ -26,6 +26,22 @@
 # 演示录像（体积较大，本地保留）
 /docs/recordings/
 
+# 教学文档（仅本地保留，不上传 GitHub）
+/docs/learning/
+/docs/auto_aim_open_source_analysis.md
+/docs/images/lesson03_corner_fix.png
+/docs/images/lesson03_live.png
+/docs/lesson01_04_zero_basics_handbook.md
+/docs/lesson01_05_accuracy_open_source_research.md
+/docs/lesson02_03_walkthrough.md
+/docs/lesson04_lab_notes.md
+/docs/lesson04_research.md
+/docs/lesson04_study_plan.md
+/docs/lesson04_walkthrough_kalman.md
+/docs/lesson05_auto_aim_open_source_analysis.md
+/docs/lesson05_study_plan.md
+/docs/lessons01_03_code_thinking.md
+
 # 本地演示工具（录屏、真值对比）
 /scripts/record_training.sh
 /scripts/show_ground_truth.py

@@ -493,6 +493,148 @@ E编号：E008
 
 ---
 
+### E009 CA/RM 双模型框架定稿：移除整车 EKF 与可信度状态机（2026-12-02）
+
+```text
+E编号：E009
+日期：2026-12-02
+代码版本：工作区未提交（基于 b8ce6d8）
+
+一、现象
+E007/E008 后旋转分支已可离线收敛，但预测链路残留三套并行的"接管判定"：
+lesson04 的整车 EKF（8 维）+ 可信度状态机（CA_ONLY/CANDIDATE/ACTIVE）、
+lesson04 的模型选择器（|ω| 迟滞）、lesson05 的 Blender（λ 迟滞）。职责
+重叠；实机甩飞无法排除"切换瞬间 EKF 状态与统一相位模型状态不一致"来源。
+
+二、证据（静态调用链梳理）
+1. vehicle_target 中 EKF 的 center/θ/ω 只在 RM 未接管时输出；该函数仅在
+   trust==ACTIVE 时返回，ACTIVE 在同帧 update_trust 里以 rm_predict_ok 为
+   前提（!rm_predict_ok → CANDIDATE），两次调用间 rotation 无 add()，
+   predict_ok(同一时间戳) 结果不变 ⇒ EKF 的 center/θ/ω 输出 100% 被 RM
+   覆盖，属死代码。
+2. 选择器 ω 回退 `rm_ready ? rotation.omega() : vehicle.x(7)` 是死输入：
+   Selector::update 在 rm_ready=false 时两条分支都不读 omega。
+3. EKF 唯一独有活输出是 center_velocity；训练旋转靶原地旋转，车心速度
+   物理真值为 0，EKF 估计还需收敛时间、可能带假平移分量。
+4. vehicle_assoc（同板关联 + 可信度状态机）与 takeover::Blender 是同一个
+   问题（RM 证据够不够接管）的两套门控：前者硬切输出分支，后者 λ 平滑
+   切瞄准点。
+5. DiagLog（frame/obs/pairs 三 CSV）全部记录整车 EKF 与同板关联内部量，
+   随 1~4 删除后失去被记录对象。
+
+四、用户方案
+"建立清晰、简洁的 CA/RM 双模型预测框架：CA 负责静止/平移单板预测，RM
+保留现有旋转中心/固定槽位/相位估计逻辑；两模型独立维护状态，统一向模型
+选择器提供预测；明确选择与接管机制避免职责重复；切换时身份/坐标/瞄准
+连续；检查 VehicleFilter/RotationModel/Lambda/Takeover，删除确定重复失效
+代码，若 VehicleFilter 已被替代则移除；保留必要跨帧关联；不加 Manager/
+Controller/状态类；不改旋转模型核心数学。"
+
+五、改动
+- 删除 VehicleFilter（8 维整车 EKF：transition/noise/predict/update/
+  observe/两帧初始化 + kVehicle* 常量 + VehicleObsDiag）。
+- 删除 include/vehicle_assoc.hpp 全文件（同板关联 associate/store_prev_
+  frame + 可信度状态机 update_trust + VehicleTrust）。
+- 删除 DiagLog（整车 EKF/配对诊断）；print_vehicle_debug → print_rm_debug
+  （RM 诊断精简版，[lesson04-rm] 每 30 帧）。
+- TrackingState：移除 VehicleFilter 成员，rotation::Model 提升为直接成员；
+  CA 的 reset() 依旧不清 rotation/selector。
+- lesson04：RM 输出统一由 rotation::Model 给出（vehicle_target 重写）；
+  position = 当前最正对枪口的板（与 hit_solver 同一相位/槽位约定，保证
+  与 CA 跟踪的可见板同一块、身份连续）；velocity/acceleration = 0（旋转
+  板线性外推无意义，命中预测归 hit_solver）；fresh_observation = 本帧
+  是否有新观测。
+- 保留：CA 9 维 KF 全链路（choose_observation 马氏关联是必要的跨帧关联）、
+  rotation_model.hpp 数学零改动、model_selector、takeover::Blender、
+  hit_solver::PlateLock、recovery。
+- Target 移除 vehicle_trust；twitch 日志移除 trust 列。
+
+六、验证
+- 编译通过（零警告，Release）。
+- 离线测试目录 /tmp/rm_test 已不存在，A~H 未复跑；rotation_model.hpp
+  数学与接口未动，理论上不受影响。
+- 实机复测待执行：CA↔RM 切换瞬间瞄准连续性、λ 爬升期（≈0.6 s）云台
+  行为、旋转靶 DPS、平移靶回归。
+
+七、结论
+- 架构定稿：CA（单板 KF）↔ RM（rotation::Model）双模型；selector 选输出
+  分支（含丢失 hold 归属），Blender 做瞄准接管平滑。保留观察中。
+- 已知取舍：RM 不含车心平移估计（center_velocity 恒 0）——考核无"平移+
+  旋转"复合目标，本阶段成立；将来需要再补估计。
+- 下一步：实机复测旋转靶与平移靶回归。
+```
+
+---
+
+### E010 双板前瞻预测与击打价值决策 + 命中可行性符号错误定位（2026-12-02）
+
+```text
+E编号：E010
+日期：2026-12-02
+代码版本：工作区未提交（基于 E009）
+
+一、现象/目标
+旋转靶每 90° 换板（2 rad/s 下 0.785 s）。旧选板逻辑是"命中时刻谁最正对
+就锁谁"的反应式切换：A 的窗口过完后云台才开始转向 B，且相邻板同时可打
+时存在反复横跳风险。目标：不依赖检测到 B，由整车模型提前预测 B 的轨迹
+与击打窗口，逐发比较 A/B 收益，在收益覆盖切换成本时提前接管 B。
+
+二、证据（含一个重要预存 bug 定位）
+1. hit_solver 可行门符号错误（预存，本次定位）：select_plate 用板外法线
+   u(φ) 算入射角并要求 d·n>0（d=枪口→板射线）。子弹命中板正面要求
+   d·n_front<0，n_front=−u(φ)：正对枪口的板 d·u≈−1 → 入射角 ≈178°，
+   被判"不可命中"；背对枪口的板反而"可命中"。后果：旧 RM 路径只会把
+   瞄准点选在背面板上（每次换板瞄准点横跳 ≈180°，实机甩飞主因候选）。
+   离线复现：修复前 solve_slot(正对板) feasible=0、impact=3.02 rad；
+   修复后 impact=7.1°、feasible=1、solve 选中正对板 slot。
+2. 参考开源决策要点（Z_LION ShootStrategy / 同济 choose_aim_point）：
+   进入侧板优先（同济 coming/leaving 角不对称）、预瞄点=下一板进窗位置
+   （Z_LION 预瞄/track_face_angle）、每板时间窗火控（Z_LION Precision/
+   AdaptivePrecision）、云台摆动成本与板到达时间平衡（Z_LION
+   calculate_rotate_cost）。
+
+四、用户方案
+"实现基于整车模型的双装甲板前瞻预测与击打价值决策：不依赖 B 被检测到；
+A/B 并行预测；双板击打价值决策（云台转向时间/运动能力/板朝向/有效击打
+面积/弹丸飞行时间/发射延迟/预测命中概率）；提前接管（B 未正对甚至不在
+视野即开始规划转向）；逐发收益决策+滞回防反复切换；保留 RM 统一相位模
+型；不改网络/不引 KF-IMM/保留 CA/RM 与跨帧关联/不做无关重构。"
+
+五、改动
+- 新增 include/plate_value.hpp（纯逻辑）：
+  · B 槽位推导：slot_B = (slot_A − sign(ω)) mod N（相位落后一块的板先
+    到枪线；离线验证 ω=±2 双方向）。
+  · 未来轨迹：θ(t+τ)=θ+ωτ+½ατ²、φ_k=θ+k·2π/N、p_k=center+r·u(φ_k)；
+    击打窗口 = |wrap(φ_k−φ_gun)|≤60° 区间（牛顿求边，含 α 精化）。
+  · 每发收益：V=P_hit/(t_flight+0.1s)，P_hit=角度门×erf(w·cosδ/2√2σ)×
+    erf(h/2√2σ)，σ_aim 与 hit_solver 同式；转向成本 t_turn=Δbearing/
+    2.5 rad/s 进入 B 最早可发射时刻。
+  · DualPlateDecision：ATTACK（逐发比较，收益条件 V_B−V_A≥0.35 连续 3
+    帧 / 截止条件 A 下一发不可行立即切）→ PREVIEW（固定槽位解提前瞄准
+    B，开火被可行门挡住）→ B 进窗转 ATTACK。旋转单调 → 结构上无横跳。
+- hit_solver.hpp：新增 solve_slot（固定槽位解）与 eval_plate；修复
+  select_plate/eval_plate 法线符号（n_front=−u(φ)）。
+- lesson05_aiming.cpp：RM 接管中每帧运行决策；PREVIEW 期以 solve_slot 解
+  替换选板解并锁定 B；PREVIEW 期 ca_rm_dist 豁免（计划内偏离不作失稳证
+  据）；重新接管时重置板锁与决策；twitch 日志新增 preview/vb_minus_va 列。
+
+六、验证
+- 全量重编零警告。离线测试（/tmp/pv_test）ALL PASS：槽位推导、窗口开闭
+  时刻（±60°，0.524/1.571 s）、价值可行门、1.5 s 时间线（ω=±2：
+  ATTACK→PREVIEW→ATTACK 周期 ≈0.77 s，A→B→C 单调无横跳）、solve_slot
+  命中点在 B 圆周上、solve 修复后选正对板（impact 7.1°、feasible=1）。
+- 实机复测待执行：旋转靶 DPS、甩飞是否消失（符号修复）、PREVIEW 期云台
+  轨迹、twitch 事件日志分析。
+
+七、结论
+- 双板前瞻决策落地：lesson05 决策层（plate_value）驱动板锁与解算方式，
+  hit_solver 提供选板解/固定槽位解。保留观察中。
+- 待确认：符号修复改变了既有 RM 瞄准行为（旧行为瞄准背面板、从未产生过
+  有效命中记录，风险低）；kSwitchValueMargin=0.35 待实机标定。
+```
+
+---
+
 
 ## 4. 历史回退与反面记录
 

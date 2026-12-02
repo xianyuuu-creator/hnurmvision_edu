@@ -118,7 +118,12 @@ inline int select_plate(const Input& in, double lead, const Eigen::Vector3d& muz
     const Eigen::Vector3d plate = plate_position(in, lead, i);
     const Eigen::Vector3d ray = plate - muzzle;
     const double ray_len = ray.norm();
-    const Eigen::Vector3d normal(std::cos(phi), std::sin(phi), 0.0);
+    // 板正面的朝向（指向枪一侧）＝ −u(φ)：u(φ) 是从车心指向板的外法线，
+    // 子弹命中正面要求 d·n_front > 0（d 为枪口→板的射线方向）。若用
+    // 外法线 u(φ)，正对枪口的板 d·u ≈ −1（入射角 ≈180°），会把背面板
+    // 判成"可命中"、正对板判成"不可命中"（2026-12-02 定位的符号错误，
+    // 实机甩飞的主因之一）。
+    const Eigen::Vector3d normal(-std::cos(phi), -std::sin(phi), 0.0);
     if (!(ray_len > 1e-6)) {
       evals[i] = {1e9, false};
       continue;
@@ -231,6 +236,104 @@ inline void fill_result(const Input& in, double t_flight, Result& out,
                      in.sigma_radius * in.sigma_radius +
                      in.radius * in.radius * sigma_theta_hit2;
   out.aim_sigma = std::sqrt(var);
+}
+
+// 单板可命中性评估（与 select_plate 同一几何口径：入射角 + 射线-板面
+// 交点 + 板内区域），无板锁。
+inline void eval_plate(const Input& in, double lead, int slot,
+                       const Eigen::Vector3d& muzzle, double* out_impact,
+                       bool* out_intersection_ok) {
+  const double theta_hit =
+      in.theta_now + in.omega * lead + 0.5 * in.alpha * lead * lead;
+  const double phi = theta_hit + slot * 2.0 * kPi / in.plate_count;
+  const Eigen::Vector3d plate = plate_position(in, lead, slot);
+  const Eigen::Vector3d ray = plate - muzzle;
+  const double ray_len = ray.norm();
+  // 板正面朝向（指向枪一侧）＝ −u(φ)：与 select_plate 同口径，见其注释。
+  const Eigen::Vector3d normal(-std::cos(phi), -std::sin(phi), 0.0);
+  if (!(ray_len > 1e-6)) {
+    if (out_impact) *out_impact = 1e9;
+    if (out_intersection_ok) *out_intersection_ok = false;
+    return;
+  }
+  const Eigen::Vector3d d = ray / ray_len;
+  const double impact = std::acos(std::clamp(d.dot(normal), -1.0, 1.0));
+  const double dn = d.dot(normal);
+  const bool inter_ok = dn > 1e-6 && ray.dot(normal) > 0.0;
+  bool inside = false;
+  if (inter_ok) {
+    const Eigen::Vector3d hit = muzzle + (ray.dot(normal) / dn) * d;
+    const Eigen::Vector3d off = hit - plate;
+    const Eigen::Vector3d tangent(-std::sin(phi), std::cos(phi), 0.0);
+    inside = std::abs(off.dot(tangent)) <= in.plate_half_width + 1e-9 &&
+             std::abs(off.z()) <= in.plate_half_height + 1e-9;
+  }
+  if (out_impact) *out_impact = impact;
+  if (out_intersection_ok) *out_intersection_ok = inter_ok && inside;
+}
+
+// 固定槽位解算：不经过选板/板锁，直接解 slot 的命中点与可命中性。
+// 双板决策提前接管 B 时使用（B 尚未正对枪口，选板逻辑会把瞄准拽回 A）。
+inline Result solve_slot(const Input& in, int slot) {
+  Result out;
+  if (!(in.bullet_speed > 0.0) || !in.muzzle.allFinite() ||
+      !in.center.allFinite() || !in.center_velocity.allFinite() ||
+      !(in.radius > 0.0) || !std::isfinite(in.theta_now) ||
+      !std::isfinite(in.omega) || !std::isfinite(in.alpha) ||
+      !std::isfinite(in.latency) || in.plate_count <= 0 ||
+      slot < 0 || slot >= in.plate_count) {
+    return out;
+  }
+
+  // 初值：直线距离 / 弹速。
+  double t = (in.center - in.muzzle).norm() / in.bullet_speed;
+  if (!(t > 0.0)) return out;
+
+  for (int i = 0; i < kMaxIterations; ++i) {
+    out.iterations = i + 1;
+    const double lead = in.latency + t;
+    const Eigen::Vector3d plate_pos = plate_position(in, lead, slot);
+    const Eigen::Vector3d aim = plate_pos - in.muzzle;
+    const double d = std::hypot(aim.x(), aim.y());
+    const double phi = std::atan2(aim.z() + 0.5 * kGravity * t * t, d);
+    const double cos_phi = std::cos(phi);
+    if (!(std::abs(cos_phi) > 1e-6)) return out;
+    const double t_new = d / (in.bullet_speed * cos_phi);
+    if (!std::isfinite(t_new) || t_new <= 0.0) return out;
+    if (std::abs(t_new - t) < 1e-6) {
+      t = t_new;
+      break;
+    }
+    t = t_new;
+  }
+
+  const double lead = in.latency + t;
+  double impact = 0.0;
+  bool inter_ok = false;
+  eval_plate(in, lead, slot, in.muzzle, &impact, &inter_ok);
+  const Eigen::Vector3d plate_pos = plate_position(in, lead, slot);
+  const Eigen::Vector3d aim = plate_pos - in.muzzle;
+  const double d = std::hypot(aim.x(), aim.y());
+  const double phi = std::atan2(aim.z() + 0.5 * kGravity * t * t, d);
+  out.t_flight = t;
+  out.lead_time = lead;
+  out.aim_point = aim;
+  out.pitch_angle = phi;
+  out.horizon_distance = d;
+  out.impact_angle_rad = impact;
+  out.slot = slot;
+  out.feasible = inter_ok && impact <= kMaxImpactAngle;
+  // 不确定度传播（与 fill_result 同口径）：σ² = 2σ_C² + σ_R² +
+  // R²·(σ_θ² + (σ_ω·lead)²)。
+  const double sigma_theta_hit2 =
+      in.sigma_theta * in.sigma_theta +
+      std::pow(in.sigma_omega * lead, 2);
+  const double var = 2.0 * in.sigma_center * in.sigma_center +
+                     in.sigma_radius * in.sigma_radius +
+                     in.radius * in.radius * sigma_theta_hit2;
+  out.aim_sigma = std::sqrt(var);
+  out.ok = true;
+  return out;
 }
 }  // namespace
 

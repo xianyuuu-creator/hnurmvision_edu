@@ -5,13 +5,26 @@
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <csignal>
+#include <iomanip>
 #include <iostream>
 #include <optional>
 
 namespace {
 volatile std::sig_atomic_t interrupted = 0;
 void on_signal(int) { interrupted = 1; }
+
+const char* recovery_mode_name(training::recovery::Mode mode) {
+  switch (mode) {
+    case training::recovery::Mode::TRACKING: return "TRACKING";
+    case training::recovery::Mode::LOST: return "LOST";
+    case training::recovery::Mode::SEARCH: return "SEARCH";
+    case training::recovery::Mode::REACQUIRE: return "REACQUIRE";
+    case training::recovery::Mode::HOLD: return "HOLD";
+  }
+  return "?";
+}
 }
 
 int main(int argc, char** argv) {
@@ -40,6 +53,11 @@ int main(int argc, char** argv) {
   static int stat_target = 0;
   static int stat_control = 0;
   static int stat_fire = 0;
+
+  // recovery 最小日志的状态变化跟踪。
+  static bool last_lesson05_control = true;
+  static training::recovery::Mode last_rc_mode =
+      training::recovery::Mode::TRACKING;
 
   while (!interrupted) {
     auto input = devices.read();
@@ -94,11 +112,20 @@ int main(int argc, char** argv) {
         // 有目标：正常跟踪路径负责云台指令；recovery 推进"重新捕获的
         // 连续确认"（REACQUIRE→TRACKING）。
         recovery.update(true, input->timestamp);
-        // 搜索锚点只记录"新观测"对应的可信指向——目标丢失后的外推
-        // 保持结果（fresh_observation=false）不得覆盖锚点。
-        if (target->fresh_observation) {
+        // 可信锚点只在"新观测 + 有效指令"时更新：lesson05 的 fail() 返回
+        // control=false 的零角度命令，不得覆盖上一次可信指向（否则目标
+        // 丢失后 recovery 会把云台拉向零位）。
+        if (target->fresh_observation && command.control &&
+            std::isfinite(command.yaw) && std::isfinite(command.pitch)) {
           recovery.note_trusted(command.yaw, command.pitch, input->timestamp);
         }
+        // lesson05 拒绝控制时的最小日志（状态变化才打印一次）。
+        if (!command.control && last_lesson05_control) {
+          std::cout << "[recovery] lesson05 control=false target=1 fresh="
+                    << (target->fresh_observation ? 1 : 0)
+                    << " anchor_kept\n";
+        }
+        last_lesson05_control = command.control;
       } else {
         // 无目标：恢复状态机接管指令。短暂丢失保持最后可信指向，
         // 超时后有界搜索，搜索失败安全退化——不再让云台冻结在错误方向。
@@ -108,7 +135,16 @@ int main(int argc, char** argv) {
           command.shoot = false;
           command.yaw = rc.yaw_rad;
           command.pitch = rc.pitch_rad;
+          // recovery 接管指令的最小日志（模式变化才打印）。
+          if (recovery.mode() != last_rc_mode) {
+            std::cout << std::fixed << std::setprecision(3)
+                      << "[recovery] mode=" << recovery_mode_name(recovery.mode())
+                      << " control=1 yaw=" << rc.yaw_rad << "rad"
+                      << " pitch=" << rc.pitch_rad << "rad target=0\n";
+            last_rc_mode = recovery.mode();
+          }
         }
+        last_lesson05_control = false;
       }
 
       // 每张图只发一条命令；没有新图时不发默认 LOST，避免空闲时 ~400 Hz

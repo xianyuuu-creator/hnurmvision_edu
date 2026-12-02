@@ -22,8 +22,9 @@ enum class Mode { CA = 0, RM = 1 };
 
 class Selector {
  public:
-  // omega_rad_s: 整车角速度（RM 有效时用 RM 的 ω，否则用 EKF 的 ω）。
-  // rm_ready: 旋转模型此刻是否可做有界预测（进入/保持 RM 的必要条件）。
+  // omega_rad_s: 旋转模型估计的整车角速度（rotation::Model::omega()）。
+  // rm_ready: 旋转模型此刻是否可做有界预测（进入/保持 RM 的必要条件；
+  //           rm_ready=false 时 omega 不参与判定，恒落 CA）。
   Mode update(double omega_rad_s, bool rm_ready) {
     if (mode_ == Mode::CA) {
       if (rm_ready && omega_rad_s >= kHighOmega) {
