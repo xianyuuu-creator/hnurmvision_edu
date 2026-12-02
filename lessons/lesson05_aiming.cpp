@@ -72,7 +72,7 @@ struct TwitchEventLog {
     double aim_x = 0, aim_y = 0, aim_z = 0;
     double pre_yaw = 0, pre_pitch = 0, post_yaw = 0, post_pitch = 0;
     double gim_yaw = 0, gim_pitch = 0;
-    double preview = 0, vb_minus_va = 0;
+    double preview = 0, net_gain_shots = 0;
   };
   std::deque<Frame> ring;      // 最近 64 帧
   std::deque<Frame> pending;   // 触发后待补的 20 帧
@@ -131,7 +131,7 @@ struct TwitchEventLog {
     out << "t_s,fresh,lambda,rm_valid,rm_residual,rm_omega,rm_theta,"
            "ca_x,ca_y,ca_z,rm_x,rm_y,rm_z,aim_x,aim_y,aim_z,"
            "pre_yaw,pre_pitch,post_yaw,post_pitch,gim_yaw,gim_pitch,"
-           "preview,vb_minus_va\n";
+           "preview,net_gain_shots\n";
     out << std::fixed << std::setprecision(6);
     for (const Frame& f : ring) {
       out << f.t_s << ',' << f.fresh << ',' << f.lambda << ','
@@ -141,7 +141,7 @@ struct TwitchEventLog {
           << ',' << f.aim_y << ',' << f.aim_z << ',' << f.pre_yaw << ','
           << f.pre_pitch << ',' << f.post_yaw << ',' << f.post_pitch << ','
           << f.gim_yaw << ',' << f.gim_pitch << ',' << f.preview << ','
-          << f.vb_minus_va << '\n';
+          << f.net_gain_shots << '\n';
     }
     for (const Frame& f : pending) {
       out << f.t_s << ',' << f.fresh << ',' << f.lambda << ','
@@ -151,7 +151,7 @@ struct TwitchEventLog {
           << ',' << f.aim_y << ',' << f.aim_z << ',' << f.pre_yaw << ','
           << f.pre_pitch << ',' << f.post_yaw << ',' << f.post_pitch << ','
           << f.gim_yaw << ',' << f.gim_pitch << ',' << f.preview << ','
-          << f.vb_minus_va << '\n';
+          << f.net_gain_shots << '\n';
     }
     std::cout << "[twitch] event dumped: " << path << "\n";
   }
@@ -317,6 +317,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     pv_in.locked_slot = rm_plate_lock.slot;
     // 云台反馈角是命令参考系（bearing + kYawFrameOffset），转回世界方位。
     pv_in.gimbal_bearing_rad = gimbal_yaw_rad - kYawFrameOffset;
+    pv_in.dt_s = dt_frame;  // 切换冷却计时
     const plate_value::DualPlateDecision::Phase pv_phase =
         plate_decision.update(pv_in);
     if (pv_phase == plate_value::DualPlateDecision::Phase::PREVIEW) {
@@ -451,7 +452,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
         plate_decision.phase() == plate_value::DualPlateDecision::Phase::PREVIEW
             ? 1.0
             : 0.0;
-    fr.vb_minus_va = plate_decision.last_margin();
+    fr.net_gain_shots = plate_decision.last_net_gain();
     twitch_log().push(fr);
   }
 
@@ -476,6 +477,10 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
               << " drop=" << drop * 1000.0 << "mm"
               << " pitch=" << command.pitch * 180.0 / kPi << "deg"
               << " lambda=" << lambda << " rm=" << (target.rm_valid ? 1 : 0)
+              << " pv=" << static_cast<int>(plate_decision.phase())
+              << " slot=" << plate_decision.target_slot()
+              << " cd=" << plate_decision.cooldown_left()
+              << " gain=" << plate_decision.last_net_gain()
               << " shoot=" << command.shoot << "\n";
   }
 

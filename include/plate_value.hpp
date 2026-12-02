@@ -25,17 +25,35 @@
 //   P_hit = [|δ_k(lead)| ≤ δ_max] · erf(w·cosδ / (2√2σ)) · erf(h / (2√2σ))
 //         （cosδ 为朝向投影的有效击打宽度）
 //   V_k(τ_fire) = P_hit / (t_flight + t_fire_interval)
-// 云台转向成本：t_turn = |Δbearing| / kGimbalMaxYawRate；B 的最早可发射
-// 时刻 τ_B = max(0, open_B − t_turn)——转向期间不产生命中，成本进入 τ_B。
 //
-// 提前接管（逐发收益 + 滞回）：攻击 A 期间每帧比较"下一发打 A"与
-// "下一发打 B"：
-//   （收益条件）V_B(τ_B) − V_A(0) ≥ kSwitchValueMargin，连续 kConfirm 帧；
-//   （截止条件）A 的下一发已不可行（命中时刻越过击打窗口）→ 立即切换；
-//   切换后进入 PREVIEW：调用方以固定槽位解把云台提前转向 B 的命中点
-//   （此时开火被可行门挡住），B 进入窗口（feasible）后转 ATTACK。
-// 旋转方向单调 → 只向前切板，结构上不存在 A/B 反复横跳；margin 与连续
-// 确认吸收价值估计噪声。
+// 真正命中时刻（earliest_fire，单调定点迭代）：开火延迟 fire_delay 必须
+// 满足 1) fire_delay ≥ t_turn（云台完成转向后才开火，t_turn 按预计命中点
+// 方位、即考虑目标在预测期间的旋转）；2) lead_hit = latency + fire_delay
+// + t_flight ∈ [open_B, close_B]（弹丸命中时刻落在击打窗口内，与
+// shot_value 同一时间口径）。飞行时间、命中点与转向时间相互关联；转向
+// 完成后已错过窗口 → B 不可行。
+//
+// 提前接管（全板并行收益比较 + 滞回 + 切换冷却）：攻击 A 期间每帧对全部
+// N 个槽位并行计算击打窗口、云台转向时间、最早可行开火时间、飞行时间与
+// 命中时刻、命中概率，候选不限于固定下一槽位。综合评分选出最佳候选 k*：
+//   score_k = P_k·(t_turn_k − lead_k)   （命中概率 ×（转向成本 − 实际命中
+//     时刻）——命中概率越高、转向越省、命中越早的板得分越高；几何上 k*
+//     即下一块朝向枪口的板，但不依赖固定槽位关系，ω 反向/N≠4 自动成立）
+// 切换判定（逐发收益 + 时间成本）：
+//   gain = P_k*·(close_A + t_turn_k* − lead_k*)/t_fire
+//        （提前转向 k* 相对"等 A 出窗再切换"多得的期望命中发数）
+//   n_A  = P_A·(close_A − lead_A)/t_fire
+//        （继续打 A 的剩余期望有效发数 = 放弃当前目标的机会成本）
+//   （收益条件）gain − n_A ≥ kSwitchHitMargin，连续 kConfirm 帧，且不在
+//     切换冷却期内——不等 A 完全失去击打机会，净收益为正即提前接管；
+//   （紧急条件）A 已不可行（命中时刻越过击打窗口）→ 立即切换到最早命中
+//     的候选，不受冷却限制；
+//   成功切换后进入 PREVIEW 并启动 kSwitchCooldown 冷却：冷却期内保持当前
+//   目标，不因短暂收益波动反复切板。
+//   PREVIEW：调用方以固定槽位解把云台提前转向 k* 的命中点（此时开火被
+//   可行门挡住），k* 进入窗口（feasible）后转 ATTACK。
+// 旋转方向单调 → 只向前切板，结构上不存在反复横跳；净收益余量、连续
+// 确认与切换冷却吸收价值估计噪声。
 //
 #include "types.hpp"
 
@@ -47,6 +65,7 @@
 namespace training {
 namespace plate_value {
 
+// ---- 决策与切换参数（集中配置，勿散落硬编码）----
 constexpr double kMaxImpactAngle = 1.047;   // rad = 60°，与 hit_solver 同门
 constexpr double kPlateWidth = 0.140;       // m，标准小装甲板宽
 constexpr double kPlateHeight = 0.060;      // m，板高
@@ -54,8 +73,10 @@ constexpr double kGimbalMaxYawRate = 2.5;   // rad/s，云台运动能力（规�
 constexpr double kFireInterval = 0.10;      // s，仿真器 FIRE 上限 10 Hz
 constexpr double kMinPlanningOmega = 0.8;   // rad/s，低于它不提前规划（选择器 CA 门同源）
 constexpr double kMaxPlanningOmegaSigma = 0.15;  // rad/s，σ_ω 超过不规划（RM 不可信）
-constexpr double kSwitchValueMargin = 0.35;      // 切换收益滞回余量（V 单位）
-constexpr int kSwitchConfirmFrames = 3;          // 连续确认帧数（与 PlateLock 同语义）
+constexpr double kSwitchHitMargin = 0.02;    // 发，提前切换所需的最小期望净收益
+constexpr int kSwitchConfirmFrames = 3;          // 收益条件连续确认帧数
+constexpr double kSwitchCooldown = 0.30;         // s，切换冷却：冷却期内不因收益波动再切板
+constexpr int kFirePlanIterations = 8;           // earliest_fire 单调定点迭代上限
 
 struct Input {
   Eigen::Vector3d center = Eigen::Vector3d::Zero();
@@ -73,6 +94,7 @@ struct Input {
   double latency = 0.0;     // s = 图像年龄 + 管道延迟（与 hit_solver::Input.latency 同口径）
   int locked_slot = -1;     // 正在攻击的板 A（hit_solver::PlateLock.slot）
   double gimbal_bearing_rad = 0.0;  // 云台当前指向（世界系方位，枪线方向）
+  double dt_s = 0.0;        // 距上次 update 的帧间隔（切换冷却计时用）
 };
 
 inline double wrap_pi(double a) { return std::remainder(a, 2.0 * kPi); }
@@ -189,14 +211,56 @@ inline ShotValue shot_value(const Input& in, int slot, double fire_delay) {
   return v;
 }
 
-// 云台从当前指向转到 B 窗口开启时命中点的转向时间。
-inline double turn_time(const Input& in, int b_slot, const Window& wb) {
-  if (!wb.ok) return 0.0;
-  const Eigen::Vector3d aim =
-      plate_position(in, b_slot, in.latency + wb.open) - in.muzzle;
-  const double bearing = std::atan2(aim.y(), aim.x());
-  const double dyaw = std::abs(wrap_pi(bearing - in.gimbal_bearing_rad));
-  return dyaw / kGimbalMaxYawRate;
+// B 的最早可行开火计划（迭代求解，见文件头注释的"真正命中时刻"）。
+struct FirePlan {
+  bool feasible = false;   // 转向完成后命中时刻仍在击打窗口内
+  double t_turn = 0.0;     // s，云台转向耗时（基于预计命中点方位）
+  double fire_delay = 0.0; // s，距离当前帧的实际开火延迟
+  double lead_hit = 0.0;   // s，弹丸命中时刻（图像时刻起算，与窗口同口径）
+  double t_flight = 0.0;   // s，弹丸飞行时间
+};
+
+// 约束：fire_delay ≥ t_turn（云台完成转向后才开火）；
+//       lead_hit = latency + fire_delay + t_flight ∈ [w.open, w.close]
+//       （命中时刻落在击打窗口内）。
+// t_flight、命中点与 t_turn 相互关联：单调定点迭代（fire_delay 只增不减）
+// 至收敛；转向完成后已错过窗口 → feasible=false。
+inline FirePlan earliest_fire(const Input& in, int slot, const Window& w) {
+  FirePlan plan;
+  if (!w.ok || !(in.bullet_speed > 0.0) ||
+      !std::isfinite(in.gimbal_bearing_rad)) {
+    return plan;
+  }
+  double fire_delay = 0.0;
+  double t_flight = 0.0;
+  double t_turn = 0.0;
+  double lead_hit = 0.0;
+  for (int i = 0; i < kFirePlanIterations; ++i) {
+    // 飞行时间与命中时刻（开火延迟口径）。
+    const Eigen::Vector3d aim =
+        plate_position(in, slot, in.latency + fire_delay) - in.muzzle;
+    t_flight = aim.norm() / in.bullet_speed;
+    if (!(t_flight > 0.0)) return plan;
+    lead_hit = in.latency + fire_delay + t_flight;
+    // 转向目标 = 预计命中点方位（考虑目标在预测期间的旋转）。
+    const Eigen::Vector3d hit_aim =
+        plate_position(in, slot, lead_hit) - in.muzzle;
+    const double bearing = std::atan2(hit_aim.y(), hit_aim.x());
+    t_turn = std::abs(wrap_pi(bearing - in.gimbal_bearing_rad)) /
+             kGimbalMaxYawRate;
+    // 两个约束合并：fire_delay ≥ max(t_turn, w.open − latency − t_flight)。
+    const double required =
+        std::max(t_turn, w.open - in.latency - t_flight);
+    if (required <= fire_delay + 1e-6) break;  // 收敛
+    fire_delay = required;
+  }
+  plan.t_turn = t_turn;
+  plan.fire_delay = fire_delay;
+  plan.lead_hit = lead_hit;
+  plan.t_flight = t_flight;
+  plan.feasible = fire_delay + 1e-6 >= t_turn &&
+                  lead_hit >= w.open && lead_hit <= w.close;
+  return plan;
 }
 
 class DualPlateDecision {
@@ -212,16 +276,21 @@ class DualPlateDecision {
     target_slot_ = -1;
     confirm_ = 0;
     last_dir_ = 0;
-    last_margin_ = 0.0;
+    last_net_gain_ = 0.0;
+    cooldown_left_ = 0.0;
+    last_evaluated_ = 0;
   }
   Phase phase() const { return phase_; }
   int target_slot() const { return target_slot_; }
-  double last_margin() const { return last_margin_; }  // V_B − V_A（诊断）
+  double last_net_gain() const { return last_net_gain_; }  // gain − n_A（发，诊断）
+  double cooldown_left() const { return cooldown_left_; }  // s，冷却剩余（诊断）
+  int last_evaluated() const { return last_evaluated_; }   // 本帧并行评估的槽位数（诊断）
 
   // 每帧调用（RM 接管中）。PREVIEW 时调用方应以 target_slot 的固定槽位
   // 解接管瞄准并锁定该槽位；ATTACK 时沿用现有 hit_solver 选板解。
   Phase update(const Input& in) {
-    last_margin_ = 0.0;
+    last_net_gain_ = 0.0;
+    last_evaluated_ = 0;
     // 基础门：无锁定 / |ω| 过低 / σ_ω 过大 → 不规划。
     if (in.locked_slot < 0 || std::abs(in.omega) < kMinPlanningOmega ||
         in.sigma_omega > kMaxPlanningOmegaSigma) {
@@ -236,30 +305,85 @@ class DualPlateDecision {
       last_dir_ = dir;
       return phase_;
     }
-    const int b_slot = next_slot(in, in.locked_slot);
+    // 切换冷却计时：成功切换后保持当前目标，不因短暂收益波动再切板。
+    if (cooldown_left_ > 0.0) {
+      cooldown_left_ =
+          std::max(0.0, cooldown_left_ - std::max(in.dt_s, 0.0));
+    }
+    const bool in_cooldown = cooldown_left_ > 0.0;
 
     if (phase_ == Phase::ATTACK) {
       target_slot_ = in.locked_slot;  // 跟随锁定（选板安全网切板后重同步）
-      const ShotValue va = shot_value(in, in.locked_slot, 0.0);
-      const Window wb = hit_window(in, b_slot);
-      if (!wb.ok) return phase_;
-      // 云台转向成本 → B 的最早可发射时刻（转向期间无命中）。
-      const double t_turn = turn_time(in, b_slot, wb);
-      const double fire_b = std::max(0.0, wb.open - t_turn);
-      const ShotValue vb = shot_value(in, b_slot, fire_b);
-      last_margin_ = vb.value - va.value;
-      const bool cutoff = !va.feasible;  // A 的下一发已不可行
-      const bool worth = vb.feasible && last_margin_ >= kSwitchValueMargin;
+      const int n = in.plate_count > 0 ? in.plate_count : 4;
+      last_evaluated_ = n;  // 本帧对全部 N 个槽位做并行评估
+
+      // ---- 1) 全板并行预测：每帧对全部 N 个槽位独立计算击打窗口、
+      //      云台转向时间、最早可行开火时间、飞行时间与命中时刻、命中
+      //      概率（复用 hit_window / earliest_fire / shot_value），候选
+      //      不限于固定下一槽位。----
+      struct Cand {
+        double lead = 0.0;    // s，实际命中时刻
+        double t_turn = 0.0;  // s，云台转向时间
+        double p_hit = 0.0;   // 命中概率
+        double score = 0.0;   // 综合评分
+        bool feasible = false;
+      };
+      Cand cand[8];
+      const Window wa = hit_window(in, in.locked_slot);
+      const FirePlan plan_a = earliest_fire(in, in.locked_slot, wa);
+      const ShotValue va = shot_value(in, in.locked_slot, plan_a.fire_delay);
+      const double lead_a = plan_a.lead_hit;
+      // A 剩余窗口的期望有效发数（继续打 A 的收益 = 放弃它的机会成本）。
+      const double n_a =
+          va.p_hit * std::max(0.0, (wa.close - lead_a) / kFireInterval);
+      int best = -1;      // 正常候选：可行且综合评分最高
+      int fallback = -1;  // 紧急兜底：全部不可行时取最早命中者
+      double fallback_lead = 1e18;
+      for (int k = 0; k < n; ++k) {
+        if (k == in.locked_slot) continue;
+        const Window wk = hit_window(in, k);
+        const FirePlan pk = earliest_fire(in, k, wk);
+        const ShotValue vk = shot_value(in, k, pk.fire_delay);
+        cand[k] = {pk.lead_hit, pk.t_turn, vk.p_hit, 0.0,
+                   pk.feasible && vk.feasible};
+        if (pk.lead_hit < fallback_lead) {
+          fallback_lead = pk.lead_hit;
+          fallback = k;
+        }
+        if (!cand[k].feasible) continue;
+        // 综合评分 = 预计命中收益 ×（转向成本 − 实际命中时刻）：命中概率
+        // 越高、转向越省、实际命中越早的板得分越高。
+        cand[k].score = vk.p_hit * (pk.t_turn - pk.lead_hit);
+        if (best < 0 || cand[k].score > cand[best].score) best = k;
+      }
+
+      // 提前转向 k* 多得的期望命中（发）：k* 的最早命中相对"等 A 出窗后
+      // 再切换"的提前量 × 命中概率 / 发射间隔。
+      const double gain =
+          best >= 0
+              ? cand[best].p_hit *
+                    (wa.close + cand[best].t_turn - cand[best].lead) /
+                    kFireInterval
+              : 0.0;
+      last_net_gain_ = best >= 0 ? gain - n_a : 0.0;  // 净收益（发）
+
+      // 紧急：A 失效/无法击打（不受冷却限制）。
+      const bool cutoff = !plan_a.feasible || !va.feasible;
+      // 收益：提前转向的期望净收益 ≥ 余量发数（冷却期内抑制）。
+      const bool worth = !in_cooldown && best >= 0 &&
+                         last_net_gain_ >= kSwitchHitMargin;
       if (cutoff || worth) {
-        if (cutoff || ++confirm_ >= kSwitchConfirmFrames) {
+        const int next = best >= 0 ? best : fallback;
+        if (next >= 0 && (cutoff || ++confirm_ >= kSwitchConfirmFrames)) {
           phase_ = Phase::PREVIEW;
-          target_slot_ = b_slot;
+          target_slot_ = next;
           confirm_ = 0;
+          cooldown_left_ = kSwitchCooldown;  // 成功切换 → 启动冷却
         }
       } else {
         confirm_ = 0;
       }
-    } else {  // PREVIEW：等 B 进入可击打窗口 → 转为攻击（B 即新 A）
+    } else {  // PREVIEW：等 k* 进入可击打窗口 → 转为攻击（k* 即新 A）
       const ShotValue vb = shot_value(in, target_slot_, 0.0);
       if (vb.feasible) phase_ = Phase::ATTACK;
     }
@@ -271,7 +395,9 @@ class DualPlateDecision {
   int target_slot_ = -1;
   int confirm_ = 0;
   int last_dir_ = 0;
-  double last_margin_ = 0.0;
+  double last_net_gain_ = 0.0;
+  double cooldown_left_ = 0.0;  // s，切换冷却剩余时间
+  int last_evaluated_ = 0;      // 本帧并行评估的槽位数（诊断）
 };
 
 }  // namespace plate_value
