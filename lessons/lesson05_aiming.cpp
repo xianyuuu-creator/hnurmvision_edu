@@ -50,6 +50,9 @@ constexpr int kFireStableFrames = 3;     // 连续有效帧后才允许开火
 constexpr double kMaxFireAimSigma = 0.05;                 // m
 constexpr double kFireGimbalYawTol = 0.10;                // rad
 constexpr double kFireGimbalPitchTol = 0.06;              // rad
+// 开火门控滞回系数：进入开火用基值门，保持开火放宽到 kFireKeepRatio 倍，
+// 防止反馈抖动与置信度抖动在门限附近无故中断射击。
+constexpr double kFireKeepRatio = 1.5;
 
 // 静止目标命令死区：抑制 PnP 噪声造成的 0.0x 度抖动，目标静止时保持
 // 上一帧命令。
@@ -72,7 +75,8 @@ struct TwitchEventLog {
     double aim_x = 0, aim_y = 0, aim_z = 0;
     double pre_yaw = 0, pre_pitch = 0, post_yaw = 0, post_pitch = 0;
     double gim_yaw = 0, gim_pitch = 0;
-    double preview = 0, net_gain_shots = 0;
+    double turning = 0, t_turn = 0;
+    double fire_reason = 0;
   };
   std::deque<Frame> ring;      // 最近 64 帧
   std::deque<Frame> pending;   // 触发后待补的 20 帧
@@ -131,7 +135,7 @@ struct TwitchEventLog {
     out << "t_s,fresh,lambda,rm_valid,rm_residual,rm_omega,rm_theta,"
            "ca_x,ca_y,ca_z,rm_x,rm_y,rm_z,aim_x,aim_y,aim_z,"
            "pre_yaw,pre_pitch,post_yaw,post_pitch,gim_yaw,gim_pitch,"
-           "preview,net_gain_shots\n";
+           "turning,t_turn,fire_reason\n";
     out << std::fixed << std::setprecision(6);
     for (const Frame& f : ring) {
       out << f.t_s << ',' << f.fresh << ',' << f.lambda << ','
@@ -140,8 +144,8 @@ struct TwitchEventLog {
           << ',' << f.rm_x << ',' << f.rm_y << ',' << f.rm_z << ',' << f.aim_x
           << ',' << f.aim_y << ',' << f.aim_z << ',' << f.pre_yaw << ','
           << f.pre_pitch << ',' << f.post_yaw << ',' << f.post_pitch << ','
-          << f.gim_yaw << ',' << f.gim_pitch << ',' << f.preview << ','
-          << f.net_gain_shots << '\n';
+          << f.gim_yaw << ',' << f.gim_pitch << ',' << f.turning << ','
+          << f.t_turn << ',' << f.fire_reason << '\n';
     }
     for (const Frame& f : pending) {
       out << f.t_s << ',' << f.fresh << ',' << f.lambda << ','
@@ -150,12 +154,61 @@ struct TwitchEventLog {
           << ',' << f.rm_x << ',' << f.rm_y << ',' << f.rm_z << ',' << f.aim_x
           << ',' << f.aim_y << ',' << f.aim_z << ',' << f.pre_yaw << ','
           << f.pre_pitch << ',' << f.post_yaw << ',' << f.post_pitch << ','
-          << f.gim_yaw << ',' << f.gim_pitch << ',' << f.preview << ','
-          << f.net_gain_shots << '\n';
+          << f.gim_yaw << ',' << f.gim_pitch << ',' << f.turning << ','
+          << f.t_turn << ',' << f.fire_reason << '\n';
     }
     std::cout << "[twitch] event dumped: " << path << "\n";
   }
 };
+
+// ---------------- 开火中断原因分类与日志 ----------------
+// 区分弹道失败、目标身份变化、模型失效、云台未到位、射击冷却与状态机
+// 切换；每次开火状态改变时记录首要原因与上一状态持续时间。
+enum class FireOffReason {
+  FIRING = 0,        // 开火条件全部满足
+  INPUT_GATE = 1,    // 输入门控（距离/年龄/速度/加速度/可达性 fail()）
+  NOT_ENGAGED = 2,   // RM 未接管（CA 路径）
+  BALLISTIC = 3,     // 弹道失败（solved 无效/命中时刻越过窗口/板外）
+  MODEL_INVALID = 4, // RM 模型失效（rm_predict_ok 过期等）
+  AIM_SIGMA = 5,     // 命中点不确定度超限
+  GIMBAL = 6,        // 云台未对准真实瞄准点
+  UNSTABLE = 7,      // 连续有效帧不足/帧间隔中断
+  SWITCHING = 8,     // 预测换板转动期（计划内停火；由弹道/对准门自然挡住）
+};
+
+const char* fire_reason_name(FireOffReason r) {
+  switch (r) {
+    case FireOffReason::FIRING: return "FIRING";
+    case FireOffReason::INPUT_GATE: return "INPUT_GATE";
+    case FireOffReason::NOT_ENGAGED: return "NOT_ENGAGED";
+    case FireOffReason::BALLISTIC: return "BALLISTIC";
+    case FireOffReason::MODEL_INVALID: return "MODEL_INVALID";
+    case FireOffReason::AIM_SIGMA: return "AIM_SIGMA";
+    case FireOffReason::GIMBAL: return "GIMBAL";
+    case FireOffReason::UNSTABLE: return "UNSTABLE";
+    case FireOffReason::SWITCHING: return "SWITCHING";
+  }
+  return "?";
+}
+
+// 文件级状态：当前原因 + 切换时刻（供 twitch 与转换日志使用）。
+int g_fire_reason = 0;
+std::chrono::steady_clock::time_point g_fire_reason_tp{};
+
+void log_fire_reason(FireOffReason r) {
+  const int ri = static_cast<int>(r);
+  if (ri == g_fire_reason) return;
+  const double dur = g_fire_reason_tp.time_since_epoch().count() != 0
+                         ? std::chrono::duration<double>(
+                               Clock::now() - g_fire_reason_tp)
+                               .count()
+                         : 0.0;
+  std::cout << "[fire] -> " << fire_reason_name(r) << " (prev="
+            << fire_reason_name(static_cast<FireOffReason>(g_fire_reason))
+            << " dur=" << dur << "s)\n";
+  g_fire_reason = ri;
+  g_fire_reason_tp = Clock::now();
+}
 
 TwitchEventLog& twitch_log() {
   static TwitchEventLog log;
@@ -176,6 +229,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   // 下一帧即恢复；重置计数会让每个尖峰再禁射 3 帧。
   const auto fail = []() {
     has_last_command = false;
+    log_fire_reason(FireOffReason::INPUT_GATE);
     return Command{};
   };
 
@@ -244,13 +298,16 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     // 用最终的 t_flight 把线性命中点对齐一次。
     aim_ca = predict_aim(age + t_flight + kExtraLeadTime);
   }
-  // 3b. 旋转模型（RM）命中点：hit_solver 逐板评估命中时刻位置/法线/
-  //     交点/入射角，选实际可命中的最正对板，并输出不确定度 aim_sigma。
+  // 3b. 旋转模型（RM）命中点。选板解（PlateLock）只用于首次锁定 A；
+  //     一旦预测换板控制器持有槽位，本帧不再跑选板解——切换期间旧选板
+  //     逻辑不得把目标抢回 A，后续瞄准一律由固定槽位解给出。
   Eigen::Vector3d aim_rm = aim_ca;
   hit_solver::Result solved;
   hit_solver::Input solve_in;
-  // 命中板身份锁定（跨帧持久）：防止相邻帧在可命中板之间无理由横跳。
+  // 命中板身份锁定（仅初始锁定用）。
   static hit_solver::PlateLock rm_plate_lock;
+  static bool prev_rm_engaged = false;
+  static plate_value::SwitchController switch_ctrl;
   if (vehicle_mode) {
     solve_in.muzzle = muzzle_offset;  // 枪口在云台原点系的位置（只处理一次）
     solve_in.center = target.center;
@@ -266,20 +323,22 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     solve_in.sigma_radius = target.rm_radius_sigma;
     solve_in.sigma_theta = target.rm_theta_sigma;
     solve_in.sigma_omega = target.rm_omega_sigma;
-    solved = hit_solver::solve(solve_in, &rm_plate_lock);
-    if (solved.ok) aim_rm = solved.aim_point;
+    if (!prev_rm_engaged || !switch_ctrl.locked()) {
+      solved = hit_solver::solve(solve_in, &rm_plate_lock);
+      if (solved.ok) aim_rm = solved.aim_point;
+    }
   }
   // 3c. 输出选择：禁止把可能属于不同板的命中点做三维融合——λ 连续
   //     爬升/衰减作为证据度量，输出为单模型真实板命中点（λ≥0.7 切入
   //     RM、<0.3 切回 CA，迟滞防抖），切换由限速器在控制层平滑。
   static takeover::Blender blender;
-  // PREVIEW（提前接管 B）期间 CA/RM 命中点偏离是"计划内提前转向"，不作
-  // 接管证据（模型健康仍由残差/圆心/ω 稳定门把关），防 Blender 把预瞄
-  // 误判为 RM 失稳。
-  static bool prev_pv_preview = false;
+  // TURNING（预测换板转动期）期间 CA/RM 命中点偏离是"计划内提前转向"，
+  // 不作接管证据（模型健康仍由残差/圆心/ω 稳定门把关），防 Blender 把
+  // 换板转向误判为 RM 失稳。
+  static bool prev_switch_turning = false;
   const double ca_rm_dist_raw =
       vehicle_mode && solved.ok ? (aim_rm - aim_ca).norm() : 0.0;
-  const double ca_rm_dist = prev_pv_preview ? 0.0 : ca_rm_dist_raw;
+  const double ca_rm_dist = prev_switch_turning ? 0.0 : ca_rm_dist_raw;
   const double lambda = blender.update(
       dt_frame, target.rm_valid, target.rm_predict_ok, target.center,
       target.omega, target.rm_residual, ca_rm_dist, target.fresh_observation);
@@ -287,49 +346,58 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   rm_engaged = vehicle_mode &&
                ((rm_engaged && lambda >= 0.3) || (!rm_engaged && lambda >= 0.7));
 
-  // 3c2. 双板前瞻预测与击打价值决策（RM 接管中）：A = 锁定板，
-  //      B = 下一槽位板，全部由 RM 状态推导、不依赖 B 被检测到。
-  //      ATTACK：沿袭现有选板解；收益/截止条件满足后提前接管 B。
-  //      PREVIEW：固定槽位解把云台提前转向 B 的命中点（开火被可行门
-  //      挡住），B 进入可击打窗口后转回 ATTACK。
-  static bool prev_rm_engaged = false;
-  static plate_value::DualPlateDecision plate_decision;
+  // 3c2. 预测换板（RM 接管中）：攻击前板 A，用统一相位模型提前预测旋转
+  //      方向上的后板 B；迭代计算云台转动时间并反求最佳启动时机（同一
+  //      命中时刻下 B 与 A 的有效可击打面积相当）。到启动时机锁定 B、云台
+  //      连续转向 B 的预测位置（每帧以剩余转动时间重新弹道解算）；切换
+  //      期间原选板逻辑不介入，目标槽位不跳变。初始锁定仅首次接管时用
+  //      一次选板解。
   if (rm_engaged && !prev_rm_engaged) {
     rm_plate_lock.reset();
-    plate_decision.reset();
+    switch_ctrl.reset();
   }
   prev_rm_engaged = rm_engaged;
+  bool switch_turning = false;  // 本帧是否处于预测换板转动期
   if (rm_engaged && vehicle_mode) {
-    plate_value::Input pv_in;
-    pv_in.center = target.center;
-    pv_in.muzzle = muzzle_offset;
-    pv_in.theta_now = target.yaw;
-    pv_in.omega = target.omega;
-    pv_in.alpha = target.rm_alpha;
-    pv_in.radius = target.radius;
-    pv_in.plate_count = target.plate_count;
-    pv_in.sigma_center = target.rm_center_sigma;
-    pv_in.sigma_radius = target.rm_radius_sigma;
-    pv_in.sigma_theta = target.rm_theta_sigma;
-    pv_in.sigma_omega = target.rm_omega_sigma;
-    pv_in.bullet_speed = bullet_speed;
-    pv_in.latency = solve_in.latency;
-    pv_in.locked_slot = rm_plate_lock.slot;
-    // 云台反馈角是命令参考系（bearing + kYawFrameOffset），转回世界方位。
-    pv_in.gimbal_bearing_rad = gimbal_yaw_rad - kYawFrameOffset;
-    pv_in.dt_s = dt_frame;  // 切换冷却计时
-    const plate_value::DualPlateDecision::Phase pv_phase =
-        plate_decision.update(pv_in);
-    if (pv_phase == plate_value::DualPlateDecision::Phase::PREVIEW) {
+    if (!switch_ctrl.locked()) {
+      const hit_solver::Result acquire = hit_solver::solve(solve_in, &rm_plate_lock);
+      if (acquire.ok) switch_ctrl.set_locked(rm_plate_lock.slot);
+    }
+    if (switch_ctrl.locked()) {
+      plate_value::Input pv_in;
+      pv_in.center = target.center;
+      pv_in.muzzle = muzzle_offset;
+      pv_in.theta_now = target.yaw;
+      pv_in.omega = target.omega;
+      pv_in.alpha = target.rm_alpha;
+      pv_in.radius = target.radius;
+      pv_in.plate_count = target.plate_count;
+      pv_in.sigma_center = target.rm_center_sigma;
+      pv_in.sigma_radius = target.rm_radius_sigma;
+      pv_in.sigma_theta = target.rm_theta_sigma;
+      pv_in.sigma_omega = target.rm_omega_sigma;
+      pv_in.bullet_speed = bullet_speed;
+      pv_in.latency = solve_in.latency;
+      // 云台反馈角是命令参考系（bearing + kYawFrameOffset、pitch + 安装
+      // 仰角），转回世界口径（solve_slot 的 pitch_angle 口径）。
+      pv_in.gimbal_bearing_rad = gimbal_yaw_rad - kYawFrameOffset;
+      pv_in.gimbal_pitch_rad = gimbal_pitch_rad + kMountPitch;
+      int target_slot = -1;
+      double fire_offset = 0.0;
+      const auto sw_phase =
+          switch_ctrl.update(pv_in, dt_frame, &target_slot, &fire_offset);
+      switch_turning =
+          sw_phase == plate_value::SwitchController::Phase::TURNING;
+      prev_switch_turning = switch_turning;
+      // 瞄准 = 目标槽位的固定槽位弹道解（到达后以命中时刻重新解算；
+      // TURNING 期 fire_offset = 剩余转动时间，瞄准点预测到到达时刻）。
       const hit_solver::Result pinned =
-          hit_solver::solve_slot(solve_in, plate_decision.target_slot());
+          hit_solver::solve_slot(solve_in, target_slot, fire_offset);
       if (pinned.ok) {
         solved = pinned;
         aim_rm = pinned.aim_point;
-        rm_plate_lock.slot = plate_decision.target_slot();
       }
     }
-    prev_pv_preview = pv_phase == plate_value::DualPlateDecision::Phase::PREVIEW;
   }
 
   Eigen::Vector3d p_aim = aim_ca;
@@ -357,8 +425,12 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   // 5. 输出角与限幅。
   Command command;
   const double target_bearing = std::atan2(p_aim.y(), p_aim.x());
-  command.yaw = target_bearing + kYawFrameOffset;
-  command.pitch = phi - kMountPitch;
+  // 真实瞄准点（限速前）：开火对准门以它衡量云台是否到位——限速输出与
+  // 云台反馈同向滞后会掩盖"尚未到位"，用真实瞄准点才能正确判未到位。
+  const double desired_yaw = target_bearing + kYawFrameOffset;
+  const double desired_pitch = phi - kMountPitch;
+  command.yaw = desired_yaw;
+  command.pitch = desired_pitch;
   if (!std::isfinite(command.yaw) || !std::isfinite(command.pitch)) {
     return fail();
   }
@@ -410,24 +482,52 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
 
   command.control = true;
   const bool stable = (++stable_frames >= kFireStableFrames);
-  // 射击与观测状态分离只在 RM 路径启用（模型可信时无检测帧连续开火，
-  // 并按命中条件/对准门控）；CA 路径保持 shoot = stable 连续帧门。
+  // 射击与观测状态分离只在 RM 路径启用；CA 路径保持 shoot = stable 连续
+  // 帧门。门控以真实瞄准点衡量云台到位，进入/保持双阈值滞回；开火中断
+  // 的首要原因逐帧分类记录（含上一状态持续时间），用于核查射击周期。
+  static bool was_shooting = false;
   bool shoot = stable;
+  FireOffReason fire_reason = FireOffReason::FIRING;
   if (rm_engaged) {
-    shoot = shoot && solved.ok && solved.feasible &&
-            solved.aim_sigma <= kMaxFireAimSigma &&
-            target.rm_predict_ok;
-    // 云台对准门：云台尚未接近目标时不开火。
+    if (!stable) {
+      shoot = false;
+      fire_reason = FireOffReason::UNSTABLE;
+    } else if (!(solved.ok && solved.feasible)) {
+      shoot = false;
+      fire_reason = FireOffReason::BALLISTIC;
+    } else if (!target.rm_predict_ok) {
+      shoot = false;
+      fire_reason = FireOffReason::MODEL_INVALID;
+    } else if (solved.aim_sigma >
+               (was_shooting ? kMaxFireAimSigma * kFireKeepRatio
+                             : kMaxFireAimSigma)) {
+      shoot = false;
+      fire_reason = FireOffReason::AIM_SIGMA;
+    }
+    // 云台对准门（相对真实瞄准点，双阈值滞回；预测换板转动期未到位
+    // 属于计划内转向，原因标注为 SWITCHING）。
     if (shoot && std::isfinite(gimbal_yaw_rad) &&
         std::isfinite(gimbal_pitch_rad)) {
+      const double yaw_tol = was_shooting ? kFireGimbalYawTol * kFireKeepRatio
+                                          : kFireGimbalYawTol;
+      const double pitch_tol =
+          was_shooting ? kFireGimbalPitchTol * kFireKeepRatio
+                       : kFireGimbalPitchTol;
       const double gim_err_yaw =
-          std::abs(takeover::wrap_pi(command.yaw - gimbal_yaw_rad));
-      const double gim_err_pitch = std::abs(command.pitch - gimbal_pitch_rad);
-      shoot = gim_err_yaw <= kFireGimbalYawTol &&
-              gim_err_pitch <= kFireGimbalPitchTol;
+          std::abs(takeover::wrap_pi(desired_yaw - gimbal_yaw_rad));
+      const double gim_err_pitch = std::abs(desired_pitch - gimbal_pitch_rad);
+      if (gim_err_yaw > yaw_tol || gim_err_pitch > pitch_tol) {
+        shoot = false;
+        fire_reason = switch_turning ? FireOffReason::SWITCHING
+                                     : FireOffReason::GIMBAL;
+      }
     }
+  } else if (!stable) {
+    fire_reason = FireOffReason::UNSTABLE;
   }
   command.shoot = shoot;
+  was_shooting = shoot;
+  log_fire_reason(fire_reason);
 
   // 8.5 抽动事件记录：限速后逐帧入环，触发时导出前后各 20 帧。
   {
@@ -448,11 +548,12 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     fr.post_pitch = command.pitch;
     fr.gim_yaw = gimbal_yaw_rad;
     fr.gim_pitch = gimbal_pitch_rad;
-    fr.preview =
-        plate_decision.phase() == plate_value::DualPlateDecision::Phase::PREVIEW
+    fr.turning =
+        switch_ctrl.phase() == plate_value::SwitchController::Phase::TURNING
             ? 1.0
             : 0.0;
-    fr.net_gain_shots = plate_decision.last_net_gain();
+    fr.t_turn = switch_ctrl.turn_remaining();
+    fr.fire_reason = static_cast<double>(g_fire_reason);
     twitch_log().push(fr);
   }
 
@@ -477,10 +578,12 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
               << " drop=" << drop * 1000.0 << "mm"
               << " pitch=" << command.pitch * 180.0 / kPi << "deg"
               << " lambda=" << lambda << " rm=" << (target.rm_valid ? 1 : 0)
-              << " pv=" << static_cast<int>(plate_decision.phase())
-              << " slot=" << plate_decision.target_slot()
-              << " cd=" << plate_decision.cooldown_left()
-              << " gain=" << plate_decision.last_net_gain()
+              << " sw=" << static_cast<int>(switch_ctrl.phase())
+              << " a=" << switch_ctrl.slot_a()
+              << " b=" << switch_ctrl.slot_b()
+              << " turn=" << switch_ctrl.turn_remaining()
+              << " fire=" << fire_reason_name(
+                                static_cast<FireOffReason>(g_fire_reason))
               << " shoot=" << command.shoot << "\n";
   }
 

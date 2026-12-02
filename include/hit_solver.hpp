@@ -273,14 +273,17 @@ inline void eval_plate(const Input& in, double lead, int slot,
 }
 
 // 固定槽位解算：不经过选板/板锁，直接解 slot 的命中点与可命中性。
-// 双板决策提前接管 B 时使用（B 尚未正对枪口，选板逻辑会把瞄准拽回 A）。
-inline Result solve_slot(const Input& in, int slot) {
+// fire_offset：相对当前帧的额外开火延迟（s，含等待/云台转动剩余时间），
+// 命中时刻 lead = latency + fire_offset + t_flight（延迟与飞行时间只叠加
+// 一次）。预测换板期间以 fire_offset = 剩余转动时间瞄准 B 的未来命中点。
+inline Result solve_slot(const Input& in, int slot, double fire_offset = 0.0) {
   Result out;
   if (!(in.bullet_speed > 0.0) || !in.muzzle.allFinite() ||
       !in.center.allFinite() || !in.center_velocity.allFinite() ||
       !(in.radius > 0.0) || !std::isfinite(in.theta_now) ||
       !std::isfinite(in.omega) || !std::isfinite(in.alpha) ||
-      !std::isfinite(in.latency) || in.plate_count <= 0 ||
+      !std::isfinite(in.latency) || !std::isfinite(fire_offset) ||
+      in.plate_count <= 0 ||
       slot < 0 || slot >= in.plate_count) {
     return out;
   }
@@ -291,7 +294,7 @@ inline Result solve_slot(const Input& in, int slot) {
 
   for (int i = 0; i < kMaxIterations; ++i) {
     out.iterations = i + 1;
-    const double lead = in.latency + t;
+    const double lead = in.latency + fire_offset + t;
     const Eigen::Vector3d plate_pos = plate_position(in, lead, slot);
     const Eigen::Vector3d aim = plate_pos - in.muzzle;
     const double d = std::hypot(aim.x(), aim.y());
@@ -307,7 +310,7 @@ inline Result solve_slot(const Input& in, int slot) {
     t = t_new;
   }
 
-  const double lead = in.latency + t;
+  const double lead = in.latency + fire_offset + t;
   double impact = 0.0;
   bool inter_ok = false;
   eval_plate(in, lead, slot, in.muzzle, &impact, &inter_ok);
