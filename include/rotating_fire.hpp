@@ -18,10 +18,12 @@
 //      误差（统一 t_fire/t_hit 口径）、云台残余角速度门（EMA 估计，进入/
 //      保持双阈值）、弹道交点误差（eval_plate 全几何检查）。不靠放宽门控
 //      换取发射数。
-//   6. 云台命令带视线角速度前馈（los_yaw/pitch_rate × kLosFfLead）：
-//      命中时刻瞄准点随板旋转移动，纯位置命令会以云台伺服滞后追在目标
-//      后面；前馈抵消滞后，反馈开火门只校验真实命中时刻瞄准点的剩余
-//      误差。瞄准与开火始终同一物理板、同一预测命中时刻。
+//   6. 云台命令 = 命中时刻瞄准角（无固定提前角/前馈）：以实际命中时刻
+//      为统一预测时刻，综合云台当前角度、云台到达模型（匀速限速
+//      2.5 rad/s，仿真实际响应）、发射调度延迟与弹丸飞行时间做到达
+//      约束调度——云台按当前延迟到不了瞄准点就顺延发射时刻并重解弹道
+//      （板位置随预测时刻重新计算），消除追尾式滞后。视线角速度保留
+//      为诊断量级，用真实板面运动（安装几何链解析导数）而非整圆近似。
 //   7. 弹道数学复用 hit_solver（solve 一次性初始锁定 + solve_slot 固定槽
 //      位解），换板算法复用 plate_value::SwitchController（滚动时域决策 +
 //      价值滞回 + 切换锁定），不复制分叉。
@@ -48,15 +50,11 @@ constexpr int kGimbalSettleFrames = 3;           // 连续低速率帧数（判�
                                                  // 避免 EMA 长尾阻滞发射）
 constexpr double kFireInterval = 0.10;           // s，真实射击冷却周期（10 Hz）
 constexpr int kFireStableFrames = 3;             // 连续有效帧门
-// 视线角速度前馈：云台命令角 = 命中时刻瞄准角 + 视线角速度 × kLosFfLead。
-// 命中时刻瞄准点本身随板旋转移动，无前馈时云台伺服以响应滞后追在目标
-// 后面（稳态误差 ≈ 视线角速度 × 伺服滞后），开火对准门被持续挡住或压后
-// 发射；前馈用视线角速度（命中时刻瞄准线的解析角速度，不直接用车体 ω）
-// 抵消这段滞后，反馈门只对真实命中时刻瞄准点校验剩余误差——前馈过大会
-// 使云台跑到瞄准点前面、反馈误差增大，同样被开火门挡住，不会放松门控。
-// kLosFfLead ≈ 云台伺服响应滞后（本仿真器 ~50 ms 级，见文档）+
-// 命令间隔余量，待实机按 [fire] 日志标定。
-constexpr double kLosFfLead = 0.10;              // s
+// ---- 云台到达模型（与仿真实现一致：命令目标角以最大角速度沿最短弧
+//      匀速逼近，无惯性与滞后常数——不是固定提前角/前馈）----
+constexpr double kGimbalSlewRate = 2.5;          // rad/s，仿真 vehicle.gimbal_rotation_speed
+constexpr int kArrivalIterations = 4;            // 到达约束-弹道耦合迭代上限
+constexpr double kArrivalTolS = 0.005;           // s，到达约束收敛门
 // 发弹延迟（开火指令 → 弹丸实际出膛，s）：时间链中唯一未实测项，标定
 // 常数；t_fire = latency + fire_offset + kFireLaunchDelay、t_hit =
 // t_fire + t_flight，瞄准点与命中预测按同一 t_hit 解算——四个时间项
@@ -118,11 +116,10 @@ struct Output {
   double t_hit = 0.0;          // 弹丸命中时刻（= t_fire + t_flight）
   double plan_start_delay = 0.0;  // 最近一次计划的启动延迟 τ*（诊断）
   hit_solver::Result solve;    // 弹道解（aim_point/pitch/t_flight/feasible/aim_sigma）
-  // 视线角速度（rad/s，命中时刻瞄准线的解析角速度）与经前馈补偿后的云台
-  // 命令角（世界口径：cmd_yaw = aim 方位 + los_yaw_rate·kLosFfLead，
-  // cmd_pitch = solve.pitch_angle + los_pitch_rate·kLosFfLead）。开火对准门
-  // 仍对 solve 的真实命中时刻瞄准点校验（最终瞄准与开火同一板、同一命中
-  // 时刻），前馈只改变发给云台的命令角。
+  // 视线角速度（rad/s，命中时刻瞄准线的解析角速度，诊断量级）与云台
+  // 命令角（世界口径：cmd = 命中时刻瞄准角，无固定前馈；发射调度延迟
+  // 已含到达约束）。开火对准门仍对 solve 的真实命中时刻瞄准点校验
+  // （最终瞄准与开火同一板、同一命中时刻）。
   double los_yaw_rate = 0.0;
   double los_pitch_rate = 0.0;
   double cmd_yaw = 0.0;
@@ -225,14 +222,35 @@ class Controller {
     out.fire_offset = fire_offset;
     out.plan_start_delay = switch_ctrl_.last_plan_delay();
 
-    // ---- 3) 弹道解（同一板身份、同一时间口径：latency + fire_offset +
-    //      发弹延迟 各只叠加一次）----
-    const double launch_delay = fire_offset + kFireLaunchDelay;
+    // ---- 3) 弹道解 + 到达约束调度（统一预测时刻：发射调度延迟 + 飞行
+    //      时间 + 云台到达时间对应同一块板、同一命中时刻）----
+    double launch_delay = fire_offset + kFireLaunchDelay;
     out.solve = hit_solver::solve_slot(hs, target_slot, launch_delay);
+    if (out.solve.ok) {
+      // 云台从当前角度以 kGimbalSlewRate 沿最短弧转向命中时刻瞄准点
+      // （仿真实际响应模型：匀速限速跟随，无滞后常数）。若按当前命中
+      // 时刻到不了，把发射调度延迟顺延到"到达即开火"的新命中时刻并
+      // 重解弹道——预测时刻改变后板位置按同一几何链重新计算（同一块
+      // 板），弹道迭代与几何预测不脱节。
+      for (int i = 0; i < kArrivalIterations; ++i) {
+        const double ay =
+            std::atan2(out.solve.aim_point.y(), out.solve.aim_point.x());
+        const double t_rem = launch_delay + out.solve.t_flight;  // 现在→命中
+        const double t_slew =
+            std::hypot(plate_value::wrap_pi(ay - in.gimbal_bearing_rad),
+                       out.solve.pitch_angle - in.gimbal_pitch_rad) /
+            kGimbalSlewRate;
+        if (!(t_rem > 0.0) || t_slew <= t_rem + kArrivalTolS) break;
+        launch_delay += t_slew - t_rem;
+        out.solve = hit_solver::solve_slot(hs, target_slot, launch_delay);
+        if (!out.solve.ok) break;
+      }
+    }
+    out.fire_offset = launch_delay - kFireLaunchDelay;  // 实际发射调度延迟（含到达约束）
     out.t_fire = in.latency + launch_delay;  // 实际发射时刻
     out.t_hit = out.solve.ok ? out.solve.lead_time : 0.0;  // 命中时刻
 
-    // ---- 4) 视线角速度前馈 + 开火状态机（进入/保持双阈值滞回）----
+    // ---- 4) 视线角速度（诊断）+ 开火状态机（进入/保持双阈值滞回）----
     const bool switching =
         sw_phase == plate_value::SwitchController::Phase::TURNING;
     const bool waiting =
@@ -243,16 +261,11 @@ class Controller {
     if (out.solve.ok) {
       aim_yaw = std::atan2(out.solve.aim_point.y(), out.solve.aim_point.x());
       aim_pitch = out.solve.pitch_angle;
-      // 命中时刻瞄准线的解析角速度（前馈专用：用视线角速度，不直接用
-      // 车体 ω）。板速度 = r·(ω+α·lead)·t̂(φ)（RM 阶段车心平移为 0）。
-      const double lead = out.solve.lead_time;
-      const double phi_hit =
-          in.theta_now + in.omega * lead + 0.5 * in.alpha * lead * lead +
-          target_slot * 2.0 * kPi / in.plate_count;
-      const double omega_hit = in.omega + in.alpha * lead;
+      // 命中时刻瞄准线的解析角速度（诊断量级）：用真实板面运动——整车
+      // 安装几何链的解析导数（安装偏航/倾角/高度差/半径偏移都包含），
+      // 不用整圆近似；与 aim_point 同一块板、同一命中时刻。
       const Eigen::Vector3d v_plate =
-          in.radius * omega_hit *
-          Eigen::Vector3d(-std::sin(phi_hit), std::cos(phi_hit), 0.0);
+          hit_solver::plate_velocity(hs, out.solve.lead_time, target_slot);
       const Eigen::Vector3d& l = out.solve.aim_point;  // 枪口→命中点
       const double d2 = l.x() * l.x() + l.y() * l.y();
       if (d2 > 1e-9) {
@@ -263,8 +276,12 @@ class Controller {
                                        out.solve.t_flight * out.solve.t_flight;
         out.los_pitch_rate = -zz * dd / (d2 + zz * zz);
       }
-      out.cmd_yaw = aim_yaw + out.los_yaw_rate * kLosFfLead;
-      out.cmd_pitch = aim_pitch + out.los_pitch_rate * kLosFfLead;
+      // 命令 = 命中时刻瞄准角（无固定提前角/前馈）。仿真云台是匀速限速
+      // 跟随器（2.5 rad/s），稳态滞后 ≈ 0——固定前馈只会造成超前偏置；
+      // 大误差的追尾滞后由上面的到达约束调度消除（发射时刻顺延到云台
+      // 到达后，而不是让云台追一个永远赶不上的命中时刻）。
+      out.cmd_yaw = aim_yaw;
+      out.cmd_pitch = aim_pitch;
     }
     const double yaw_err =
         std::abs(plate_value::wrap_pi(aim_yaw - in.gimbal_bearing_rad));

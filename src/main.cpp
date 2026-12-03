@@ -113,6 +113,12 @@ int main(int argc, char** argv) {
         command = training::lesson05_aiming(
             *target, input->timestamp, input->bullet_speed,
             input->gimbal_yaw_rad, input->gimbal_pitch_rad);
+        // 统一预测时刻：把弹道解的命中时刻/板槽位回写跟踪状态，下一帧
+        // 画面预测框与该命中时刻对齐（预测框与弹道/开火同一口径）。
+        if (command.has_rm_aim) {
+          tracking.rm_aim_lead_s = command.rm_aim_lead_s;
+          tracking.rm_aim_slot = command.rm_aim_slot;
+        }
         // 有目标：正常跟踪路径负责云台指令；recovery 推进"重新捕获的
         // 连续确认"（REACQUIRE→TRACKING）。
         recovery.update(true, input->timestamp);
@@ -175,7 +181,8 @@ int main(int argc, char** argv) {
       }
 
       // 250 ms 预测框：和当前检测框不同颜色，方便录屏对比。整车模式为
-      // 预测板 4 个三维角点的完整透视投影（随姿态变形），中心用十字标出。
+      // 预测板 4 个三维角点的完整透视投影（随姿态变形），中心用十字标出；
+      // 有弹道解时预测时刻对齐到命中时刻（统一预测时刻）。
       if (tracking.has_prediction) {
         std::vector<cv::Point> predicted_points;
         predicted_points.reserve(tracking.predicted_corners.size());
@@ -184,9 +191,13 @@ int main(int argc, char** argv) {
         }
         cv::polylines(input->image, predicted_points, true,
                       cv::Scalar(0, 165, 255), 2);
+        const double label_lead =
+            (tracking.rm_aim_lead_s > 0.0 &&
+             std::isfinite(tracking.rm_aim_lead_s))
+                ? tracking.rm_aim_lead_s
+                : tracking.prediction_horizon;
         cv::putText(input->image,
-                    cv::format("predicted +%.0f ms",
-                               tracking.prediction_horizon * 1000.0),
+                    cv::format("predicted +%.0f ms", label_lead * 1000.0),
                     predicted_points[1] + cv::Point(10, -8),
                     cv::FONT_HERSHEY_SIMPLEX, 0.5,
                     cv::Scalar(0, 165, 255), 1, cv::LINE_AA);

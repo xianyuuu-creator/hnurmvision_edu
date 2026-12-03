@@ -218,5 +218,30 @@ inline void corners_world(const Eigen::Vector3d& center_w, double theta_now,
   }
 }
 
+// 车体坐标系角点在 lead 时刻的世界速度（T_world_vehicle(t) 对时间求导）：
+// d/dt[R(θ)·p_v] = ω_eff·(c.x·t̂(θ) − c.y·û(θ))，ω_eff = ω + α·lead，加车
+// 心速度。与 corners_world 同一几何链——安装偏航/倾角/高度差都体现在
+// p_v 里，视线角速度等派生量用真实板面运动而不是整圆近似。
+inline Eigen::Vector3d corner_velocity(const Eigen::Vector3d& center_velocity,
+                                       double theta_now, double omega,
+                                       double alpha, double lead,
+                                       const Eigen::Vector3d& corner_v) {
+  const double th = theta_now + omega * lead + 0.5 * alpha * lead * lead;
+  const double w = omega + alpha * lead;
+  return center_velocity +
+         w * (corner_v.x() * Eigen::Vector3d(-std::sin(th), std::cos(th), 0.0) -
+              corner_v.y() * Eigen::Vector3d(std::cos(th), std::sin(th), 0.0));
+}
+
+// 板中心（角点均值）在 lead 时刻的世界速度：刚体安装几何下任一角点的
+// 导数相同，取均值抑制数值差异；与 plate_pose().position 同一几何链。
+inline Eigen::Vector3d plate_center_velocity(
+    const Eigen::Vector3d& center_velocity, double theta_now, double omega,
+    double alpha, double lead, const Eigen::Vector3d corners_v[4]) {
+  const Eigen::Vector3d mean =
+      0.25 * (corners_v[0] + corners_v[1] + corners_v[2] + corners_v[3]);
+  return corner_velocity(center_velocity, theta_now, omega, alpha, lead, mean);
+}
+
 }  // namespace plate_geom
 }  // namespace training

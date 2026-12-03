@@ -453,10 +453,12 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   // 云台反馈同向滞后会掩盖"尚未到位"，用真实瞄准点才能正确判未到位。
   double desired_yaw = target_bearing + kYawFrameOffset;
   double desired_pitch = phi - kMountPitch;
-  // 旋转靶：命令角带视线角速度前馈（cmd = 命中时刻瞄准角 + 视线角速度 ×
-  // kLosFfLead），补偿云台伺服响应滞后——纯位置命令会以滞后追在旋转目标
-  // 后面；反馈开火门仍对真实命中时刻瞄准点（target_bearing/phi）校验剩余
-  // 误差。静止/平移路径不经过此分支，保持原样。
+  // 旋转靶：命令角 = 命中时刻瞄准角（无固定提前角）。仿真云台是匀速
+  // 限速跟随器，稳态滞后≈0；大误差的追尾滞后由 rotating_fire 的到达
+  // 约束调度消除（发射调度延迟顺延到云台到达后的命中时刻，弹道随预测
+  // 时刻重解、板位置重新计算）。反馈开火门仍对真实命中时刻瞄准点
+  // （target_bearing/phi）校验剩余误差。静止/平移路径不经过此分支，
+  // 保持原样。
   if (rm_engaged && rf_out.solve.ok) {
     desired_yaw = rf_out.cmd_yaw + kYawFrameOffset;
     desired_pitch = rf_out.cmd_pitch - kMountPitch;
@@ -565,6 +567,13 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     command.hit_point_prediction = rf_out.solve.aim_point + muzzle_offset;
     command.hit_due_s = rf_out.t_hit;  // 图像时刻 → 命中时刻（s）
     command.hit_slot = rf_out.slot;
+  }
+  // 统一预测时刻：RM 接管时每帧带出弹道解的命中时刻与板槽位，画面
+  // 预测框与该时刻对齐（预测框与弹道/开火同一块板、同一命中时刻）。
+  if (rm_engaged && rf_out.solve.ok) {
+    command.has_rm_aim = true;
+    command.rm_aim_lead_s = rf_out.solve.lead_time;
+    command.rm_aim_slot = rf_out.slot;
   }
 
   // 8.5 抽动事件记录：限速后逐帧入环，触发时导出前后各 20 帧。

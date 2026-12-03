@@ -98,5 +98,10 @@ struct Command {
   Eigen::Vector3d hit_point_prediction = Eigen::Vector3d::Zero();  // 世界系命中点（相对云台原点）
   double hit_due_s = 0.0;  // 从图像时刻到命中时刻的秒数（t_hit 口径）
   int hit_slot = -1;       // 预测命中的物理板槽位
+  // 旋转靶统一预测时刻（画面预测框用）：RM 接管时每帧带出命中时刻与
+  // 目标板槽位，画面预测与该时刻对齐（弹道解与预测框同一命中时刻）。
+  bool has_rm_aim = false;
+  double rm_aim_lead_s = 0.0;  // 命中时刻 lead（图像时刻口径）
+  int rm_aim_slot = -1;        // 本帧弹道解的物理板槽位
 };
 }  // namespace training

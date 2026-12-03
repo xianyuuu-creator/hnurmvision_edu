@@ -81,6 +81,10 @@ struct TrackingState {
     plate_geom::Visibility visibility = plate_geom::Visibility::INVALID;
   };
   std::array<PlatePrediction, 8> plate_predictions{};
+  // 统一预测时刻（上一帧旋转靶弹道解的命中时刻与板槽位，由 main 从
+  // Command 写入）：预测框与该命中时刻对齐，与弹道/开火同一时刻口径。
+  double rm_aim_lead_s = 0.0;
+  int rm_aim_slot = -1;
 
   // --- 录屏/答辩用的 PnP 自检数据 ---
   bool has_reprojection_error = false;
@@ -114,6 +118,8 @@ struct TrackingState {
     has_predicted_center = false;
     predicted_center = cv::Point2f(0.0f, 0.0f);
     plate_predictions.fill(PlatePrediction{});
+    rm_aim_lead_s = 0.0;
+    rm_aim_slot = -1;
     has_prediction_error = false;
     last_prediction_error = 0.0;
     has_reprojection_error = false;

@@ -332,15 +332,11 @@ void initialize_filter(TrackingState& state, const Eigen::Vector3d& position,
 // 估计）；换板只改变槽位，统一车辆相位连续。
 double wrap_pi(double angle) { return std::remainder(angle, 2.0 * kPi); }
 
-// 板朝向角在水平面的单位向量（板外法线方向，也即车心指向板的方向）。
-Eigen::Vector3d plate_direction(double phi) {
-  return Eigen::Vector3d(std::cos(phi), std::sin(phi), 0.0);
-}
-
 // RM 分支统一输出：整车状态全部由统一车辆相位模型给出（圆心/半径/相位/
-// ω/α/不确定度），无第二个车辆估计器。position 取当前最正对枪口的板
-// （与 hit_solver 同一相位/槽位约定），使 CA↔RM 切换时瞄准点落在同一块
-// 可见板上、目标身份连续；velocity/acceleration 为 0——旋转板的线性
+// ω/α/不确定度），无第二个车辆估计器。position 取当前最正对枪口的板的
+// **真实板心**——整车安装几何链（geom 角点均值，或默认矩形先验 + 该板
+// 高度偏移），与 hit_solver/画面预测同一套几何，消除"预测中心/回退瞄准
+// 与实际板面高度不一致"；velocity/acceleration 为 0——旋转板的线性
 // 外推无意义，命中时刻预测由第五讲 hit_solver 承担。
 std::optional<Target> vehicle_target(const rotation::Model& rm,
                                      const plate_geom::Model& plate_model,
@@ -360,12 +356,6 @@ std::optional<Target> vehicle_target(const rotation::Model& rm,
   const double phi_shoot = std::atan2(-target.center.y(), -target.center.x());
   const int slot = static_cast<int>(std::lround(
       wrap_pi(phi_shoot - target.yaw) * target.plate_count / (2.0 * kPi)));
-  const double phi_plate =
-      target.yaw + slot * 2.0 * kPi / target.plate_count;
-  target.position = target.center + target.radius * plate_direction(phi_plate);
-  target.velocity.setZero();
-  target.acceleration.setZero();
-  target.fresh_observation = fresh;
 
   target.rm_valid = rm.valid();
   target.rm_residual = rm.residual_rms();
@@ -382,6 +372,23 @@ std::optional<Target> vehicle_target(const rotation::Model& rm,
   // 每块物理板的安装几何（车体坐标系角点，随板身份持久；预测框/
   // hit_solver/弹道命中判定共用）。
   plate_model.export_set(target.plate_geom, target.plate_count);
+
+  // position = 最正对板的真实板心（整车安装几何链，lead=0 即当前时刻；
+  // 与 hit_solver::plate_pose 完全同源，含安装高度/偏航偏移）。
+  hit_solver::Input g_in;
+  g_in.center = target.center;
+  g_in.theta_now = target.yaw;
+  g_in.omega = target.omega;
+  g_in.alpha = target.rm_alpha;
+  g_in.radius = target.radius;
+  g_in.plate_count = target.plate_count;
+  for (int i = 0; i < 8; ++i)
+    g_in.plate_z_offset[i] = (i < 4) ? target.plate_z_offset[i] : 0.0;
+  g_in.geom = target.plate_geom;
+  target.position = hit_solver::plate_pose(g_in, 0.0, slot).position;
+  target.velocity.setZero();
+  target.acceleration.setZero();
+  target.fresh_observation = fresh;
   return target;
 }
 
@@ -402,7 +409,13 @@ void draw_vehicle_prediction(TrackingState& state, const Target& vt,
   state.has_prediction = false;
   state.has_predicted_center = false;
   state.plate_predictions.fill(TrackingState::PlatePrediction{});
+  // 统一预测时刻：有上一帧弹道解的命中时刻时，预测框与该时刻对齐
+  // （与弹道/开火同一块板、同一命中时刻）；否则用配置的显示前瞻。
   double horizon = state.prediction_horizon;
+  if (state.rm_aim_lead_s > 0.0 && std::isfinite(state.rm_aim_lead_s) &&
+      state.rm_aim_lead_s < 1.5) {
+    horizon = state.rm_aim_lead_s;
+  }
   if (!std::isfinite(horizon) || horizon <= 0.0) horizon = 0.25;
 
   // 预测时刻最正对枪口（云台原点，近似）的板（与既有显示口径一致）。
@@ -429,6 +442,13 @@ void draw_vehicle_prediction(TrackingState& state, const Target& vt,
   // 观察者 = 世界系原点（云台原点；本讲义世界系即以云台原点为原点），
   // 可见性参考点 = 车心（lead 时刻，与角点同一外推口径）。
   const Eigen::Vector3d observer = Eigen::Vector3d::Zero();
+
+  // 主预测框优先取弹道解的板槽位（与开火同一块板），可见且投影成功才
+  // 采纳；否则退回最正对枪口的可见板。
+  int preferred_slot =
+      (state.rm_aim_slot >= 0 && state.rm_aim_slot < vt.plate_count)
+          ? state.rm_aim_slot
+          : -1;
 
   // 三板并行预测：每块物理板独立投影（身份 = 槽位，跨帧一致）。
   int best_slot = -1;
@@ -466,9 +486,11 @@ void draw_vehicle_prediction(TrackingState& state, const Target& vt,
         }
       }
     }
-    // 主预测框候选：可见且成功投影的板中取最正对枪口者。
+    // 主预测框候选：弹道解的板槽位优先（可见且投影成功），否则取可见
+    // 板中最正对枪口者。
     if (pp.has && pp.visibility == plate_geom::Visibility::VISIBLE) {
-      const double dev = std::abs(wrap_pi(slot - most_facing));
+      double dev = std::abs(wrap_pi(slot - most_facing));
+      if (slot == preferred_slot) dev -= 10.0;  // 与开火同一块板：大幅优先
       if (dev < best_dev) {
         best_dev = dev;
         best_slot = slot;

@@ -164,6 +164,28 @@ namespace {
 inline Eigen::Vector3d plate_position(const Input& in, double lead, int slot) {
   return plate_pose(in, lead, slot).position;
 }
+}  // namespace
+
+// 板中心在 lead 时刻的世界速度（与 plate_pose 同一几何链）：整车安装
+// 几何用角点均值的解析导数（车体系角点，安装偏航/倾角/高度差/半径偏移
+// 都体现在内）；默认矩形先验退化为 r·ω_eff·t̂(φ)。供视线角速度等派生
+// 量使用——真实板面运动，不是整圆近似。
+inline Eigen::Vector3d plate_velocity(const Input& in, double lead, int slot) {
+  const double th = in.theta_now + in.omega * lead +
+                   0.5 * in.alpha * lead * lead;
+  const double w = in.omega + in.alpha * lead;
+  if (slot >= 0 && slot < 8 && in.geom.has[slot]) {
+    return plate_geom::plate_center_velocity(in.center_velocity, in.theta_now,
+                                             in.omega, in.alpha, lead,
+                                             in.geom.corners[slot]);
+  }
+  const double phi = th + slot * 2.0 * kPi / in.plate_count;
+  return in.center_velocity +
+         in.radius * w *
+             Eigen::Vector3d(-std::sin(phi), std::cos(phi), 0.0);
+}
+
+namespace {
 
 // 单板可命中性评估（与 select_plate 同一几何口径：入射角 + 射线-板面
 // 交点 + 板内区域），无板锁。
