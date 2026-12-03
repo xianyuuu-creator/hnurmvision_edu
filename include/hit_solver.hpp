@@ -12,6 +12,7 @@
 // 原点系，aim_point = 板位置 − muzzle（枪口偏移只处理一次）。
 // 收敛：|g′| ≈ (r·ω + |vc|)/v₀ ≪ 1，3~5 次迭代残差 <0.1 ms。
 //
+#include "plate_geometry.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -65,9 +66,16 @@ struct Input {
   double sigma_radius = 0.0;                                 // m
   double sigma_theta = 0.0;                                  // rad，σ_θ（参考时刻）
   double sigma_omega = 0.0;                                  // rad/s
-  // 板面有效区域（标准小装甲 140×60 mm 的一半）。
+  // 板面有效区域（标准小装甲 140×60 mm 的一半；仅 geom.has[slot]=false
+  // 的默认矩形先验使用）。
   double plate_half_width = 0.070;
   double plate_half_height = 0.030;
+  // 每块物理板的高度偏移（m，相对圆拟合中心 z；板位置/弹道交点/命中
+  // 区域检查共用同一套三维几何）。默认全 0 = 各板共用中心高度。
+  double plate_z_offset[8] = {};
+  // 每块物理板的安装几何（车体坐标系 4 角点，随板身份；由 plate_geom::
+  // Model 多帧估计，预测框/命中检查共用）。has=false → 默认矩形先验。
+  PlateGeometrySet geom;
 };
 
 struct Result {
@@ -87,13 +95,113 @@ struct Result {
   int iterations = 0;
 };
 
+// ---- 旋转靶板面几何（画面预测四边形与命中检查共用同一套定义）----
+// 板面由 4 角点给出（顺序：左上/右上/右下/左下，面向板正面看）；板正面
+// 法线 n_front = (c1−c0)×(c3−c0) 归一化（角点序保证指向枪一侧；若用外法
+// 线 u(φ)，正对枪口的板 d·u ≈ −1（入射角 ≈180°），会把背面板判成"可命
+// 中"——2026-12-02 定位的符号错误，实机甩飞的主因之一）。
+// 几何来源（优先级）：geom.has[slot] 的整车模型安装几何（车体坐标系
+// 角点，经 T_world_vehicle(t) 外推，支持上窄下宽/前后偏移/安装倾角/
+// 独立高度）；否则默认矩形先验（plate_half_width/height + 槽位高度偏移，
+// 估计收敛前的种子，与 plate_geom::Model 的初始先验一致）。
+struct PlatePose {
+  Eigen::Vector3d position = Eigen::Vector3d::Zero();      // 板中心（角点均值）
+  Eigen::Vector3d front_normal = Eigen::Vector3d::Zero();  // 板正面法线（指向枪一侧）
+  Eigen::Vector3d tangent = Eigen::Vector3d::Zero();       // 顶边方向
+  Eigen::Vector3d corners[4]{};                            // 左上/右上/右下/左下
+};
+
+inline PlatePose plate_pose(const Input& in, double lead, int slot) {
+  PlatePose g;
+  const Eigen::Vector3d center_lead = in.center + in.center_velocity * lead;
+  if (slot >= 0 && slot < 8 && in.geom.has[slot]) {
+    // 整车模型安装几何：p_world = T_world_vehicle(lead) × P_vehicle，
+    // 与画面预测四边形同一套角点、同一预测姿态。
+    plate_geom::corners_world(center_lead, in.theta_now, in.omega, in.alpha,
+                              lead, in.geom.corners[slot], g.corners);
+    const Eigen::Vector3d n =
+        (g.corners[1] - g.corners[0]).cross(g.corners[3] - g.corners[0]);
+    const double area = n.norm();
+    if (!(area > 1e-9)) {
+      // 退化几何：回退默认矩形先验。
+      g = PlatePose{};
+    } else {
+      g.front_normal = n / area;
+      g.tangent = (g.corners[1] - g.corners[0]).normalized();
+      g.position = 0.25 * (g.corners[0] + g.corners[1] + g.corners[2] +
+                           g.corners[3]);
+      return g;
+    }
+  }
+  // 默认矩形先验（估计收敛前的种子）。
+  const double phi =
+      in.theta_now + in.omega * lead + 0.5 * in.alpha * lead * lead +
+      slot * 2.0 * kPi / in.plate_count;
+  const double z =
+      in.center.z() +
+      ((slot >= 0 && slot < 8) ? in.plate_z_offset[slot] : 0.0);
+  g.position =
+      center_lead +
+      in.radius * Eigen::Vector3d(std::cos(phi), std::sin(phi), 0.0) +
+      Eigen::Vector3d(0.0, 0.0, z - in.center.z());
+  g.front_normal = Eigen::Vector3d(-std::cos(phi), -std::sin(phi), 0.0);
+  g.tangent = Eigen::Vector3d(-std::sin(phi), std::cos(phi), 0.0);
+  const Eigen::Vector3d up = Eigen::Vector3d::UnitZ();
+  g.corners[0] = g.position - in.plate_half_width * g.tangent +
+                 in.plate_half_height * up;  // 左上
+  g.corners[1] = g.position + in.plate_half_width * g.tangent +
+                 in.plate_half_height * up;  // 右上
+  g.corners[2] = g.position + in.plate_half_width * g.tangent -
+                 in.plate_half_height * up;  // 右下
+  g.corners[3] = g.position - in.plate_half_width * g.tangent -
+                 in.plate_half_height * up;  // 左下
+  return g;
+}
+
 namespace {
-// 板 i 在命中时刻的位置（统一相位 + 车心平移）。
+// 板 i 在 lead 时刻的位置（板中心 = 角点均值；统一相位 + 车心平移 +
+// 该物理板的安装几何/高度偏移）。
 inline Eigen::Vector3d plate_position(const Input& in, double lead, int slot) {
-  const double phi = in.theta_now + in.omega * lead + 0.5 * in.alpha * lead * lead +
-                     slot * 2.0 * kPi / in.plate_count;
-  return in.center + in.center_velocity * lead +
-         in.radius * Eigen::Vector3d(std::cos(phi), std::sin(phi), 0.0);
+  return plate_pose(in, lead, slot).position;
+}
+
+// 单板可命中性评估（与 select_plate 同一几何口径：入射角 + 射线-板面
+// 交点 + 板内区域），无板锁。
+inline void eval_plate(const Input& in, double lead, int slot,
+                       const Eigen::Vector3d& muzzle, double* out_impact,
+                       bool* out_intersection_ok) {
+  // 与画面预测四边形共用同一套板面几何：命中检查的板姿态/角点/法线
+  // 都来自 plate_pose（整车模型安装几何或默认矩形先验），不是世界轴
+  // 对齐外接矩形，也不是固定 140×60 矩形。
+  const PlatePose g = plate_pose(in, lead, slot);
+  const Eigen::Vector3d ray = g.position - muzzle;
+  const double ray_len = ray.norm();
+  if (!(ray_len > 1e-6)) {
+    if (out_impact) *out_impact = 1e9;
+    if (out_intersection_ok) *out_intersection_ok = false;
+    return;
+  }
+  const Eigen::Vector3d d = ray / ray_len;
+  const double impact =
+      std::acos(std::clamp(d.dot(g.front_normal), -1.0, 1.0));
+  const double dn = d.dot(g.front_normal);
+  const bool inter_ok = dn > 1e-6 && ray.dot(g.front_normal) > 0.0;
+  bool inside = false;
+  if (inter_ok) {
+    // 射线-板面交点落在 4 角点张成的板面凸四边形内（叉积符号一致法，
+    // 对非矩形/梯形/倾斜板同样精确）。
+    const Eigen::Vector3d hit = muzzle + (ray.dot(g.front_normal) / dn) * d;
+    inside = true;
+    for (int k = 0; k < 4; ++k) {
+      const Eigen::Vector3d edge = g.corners[(k + 1) % 4] - g.corners[k];
+      if (edge.cross(hit - g.corners[k]).dot(g.front_normal) < -1e-9) {
+        inside = false;
+        break;
+      }
+    }
+  }
+  if (out_impact) *out_impact = impact;
+  if (out_intersection_ok) *out_intersection_ok = inter_ok && inside;
 }
 
 // 逐板可命中性评估 + 命中板身份锁定：命中时刻位置、法线、射线-板面
@@ -101,9 +209,8 @@ inline Eigen::Vector3d plate_position(const Input& in, double lead, int slot) {
 inline int select_plate(const Input& in, double lead, const Eigen::Vector3d& muzzle,
                         double* out_impact, bool* out_intersection_ok,
                         PlateLock* lock = nullptr) {
-  const double theta_hit =
-      in.theta_now + in.omega * lead + 0.5 * in.alpha * lead * lead;
-  // 逐板评估（板 i 的物理身份固定：θ+i·2π/N）。
+  // 逐板评估（板 i 的物理身份固定：θ+i·2π/N；几何口径与 eval_plate 完全
+  // 一致——同一预测姿态的射线-板面交点 + 角点四边形命中区域 + 入射角）。
   struct Eval {
     double impact;
     bool inter_ok;
@@ -114,36 +221,10 @@ inline int select_plate(const Input& in, double lead, const Eigen::Vector3d& muz
   double best_impact = 1e9;
   bool best_feasible = false;
   for (int i = 0; i < np; ++i) {
-    const double phi = theta_hit + i * 2.0 * kPi / in.plate_count;
-    const Eigen::Vector3d plate = plate_position(in, lead, i);
-    const Eigen::Vector3d ray = plate - muzzle;
-    const double ray_len = ray.norm();
-    // 板正面的朝向（指向枪一侧）＝ −u(φ)：u(φ) 是从车心指向板的外法线，
-    // 子弹命中正面要求 d·n_front > 0（d 为枪口→板的射线方向）。若用
-    // 外法线 u(φ)，正对枪口的板 d·u ≈ −1（入射角 ≈180°），会把背面板
-    // 判成"可命中"、正对板判成"不可命中"（2026-12-02 定位的符号错误，
-    // 实机甩飞的主因之一）。
-    const Eigen::Vector3d normal(-std::cos(phi), -std::sin(phi), 0.0);
-    if (!(ray_len > 1e-6)) {
-      evals[i] = {1e9, false};
-      continue;
-    }
-    const Eigen::Vector3d d = ray / ray_len;  // 枪口→板中心的射线方向
-    // 板外法线与入射射线的 3D 夹角。
-    const double impact =
-        std::acos(std::clamp(d.dot(normal), -1.0, 1.0));
-    // 射线-板面交点（板局部坐标检查；中心瞄准时交点即板中心）。
-    const double dn = d.dot(normal);
-    const bool inter_ok = dn > 1e-6 && ray.dot(normal) > 0.0;
-    bool inside = false;
-    if (inter_ok) {
-      const Eigen::Vector3d hit = muzzle + (ray.dot(normal) / dn) * d;
-      const Eigen::Vector3d off = hit - plate;
-      const Eigen::Vector3d tangent(-std::sin(phi), std::cos(phi), 0.0);
-      inside = std::abs(off.dot(tangent)) <= in.plate_half_width + 1e-9 &&
-               std::abs(off.z()) <= in.plate_half_height + 1e-9;
-    }
-    evals[i] = {impact, inter_ok && inside};
+    double impact = 0.0;
+    bool inter_ok = false;
+    eval_plate(in, lead, i, muzzle, &impact, &inter_ok);
+    evals[i] = {impact, inter_ok};
     if (evals[i].inter_ok && impact <= kMaxImpactAngle &&
         impact < best_impact) {
       best_slot = i;
@@ -236,40 +317,6 @@ inline void fill_result(const Input& in, double t_flight, Result& out,
                      in.sigma_radius * in.sigma_radius +
                      in.radius * in.radius * sigma_theta_hit2;
   out.aim_sigma = std::sqrt(var);
-}
-
-// 单板可命中性评估（与 select_plate 同一几何口径：入射角 + 射线-板面
-// 交点 + 板内区域），无板锁。
-inline void eval_plate(const Input& in, double lead, int slot,
-                       const Eigen::Vector3d& muzzle, double* out_impact,
-                       bool* out_intersection_ok) {
-  const double theta_hit =
-      in.theta_now + in.omega * lead + 0.5 * in.alpha * lead * lead;
-  const double phi = theta_hit + slot * 2.0 * kPi / in.plate_count;
-  const Eigen::Vector3d plate = plate_position(in, lead, slot);
-  const Eigen::Vector3d ray = plate - muzzle;
-  const double ray_len = ray.norm();
-  // 板正面朝向（指向枪一侧）＝ −u(φ)：与 select_plate 同口径，见其注释。
-  const Eigen::Vector3d normal(-std::cos(phi), -std::sin(phi), 0.0);
-  if (!(ray_len > 1e-6)) {
-    if (out_impact) *out_impact = 1e9;
-    if (out_intersection_ok) *out_intersection_ok = false;
-    return;
-  }
-  const Eigen::Vector3d d = ray / ray_len;
-  const double impact = std::acos(std::clamp(d.dot(normal), -1.0, 1.0));
-  const double dn = d.dot(normal);
-  const bool inter_ok = dn > 1e-6 && ray.dot(normal) > 0.0;
-  bool inside = false;
-  if (inter_ok) {
-    const Eigen::Vector3d hit = muzzle + (ray.dot(normal) / dn) * d;
-    const Eigen::Vector3d off = hit - plate;
-    const Eigen::Vector3d tangent(-std::sin(phi), std::cos(phi), 0.0);
-    inside = std::abs(off.dot(tangent)) <= in.plate_half_width + 1e-9 &&
-             std::abs(off.z()) <= in.plate_half_height + 1e-9;
-  }
-  if (out_impact) *out_impact = impact;
-  if (out_intersection_ok) *out_intersection_ok = inter_ok && inside;
 }
 
 // 固定槽位解算：不经过选板/板锁，直接解 slot 的命中点与可命中性。
@@ -373,11 +420,8 @@ inline Result solve(const Input& in, PlateLock* lock = nullptr) {
           std::remainder(phi_shoot - theta_fire, 2.0 * kPi) * in.plate_count /
           (2.0 * kPi)));
     }
-    const double phi_plate = theta_fire + slot * 2.0 * kPi / in.plate_count;
-    const Eigen::Vector3d plate_dir(std::cos(phi_plate), std::sin(phi_plate),
-                                    0.0);
-    const Eigen::Vector3d plate_pos =
-        in.center + in.center_velocity * lead + in.radius * plate_dir;
+    // 迭代位置与最终 fill_result 同一套几何（含该物理板高度偏移）。
+    const Eigen::Vector3d plate_pos = plate_position(in, lead, slot);
     const Eigen::Vector3d aim = plate_pos - in.muzzle;
     const double d = std::hypot(aim.x(), aim.y());
     const double phi = std::atan2(aim.z() + 0.5 * kGravity * t * t, d);

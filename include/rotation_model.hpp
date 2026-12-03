@@ -98,7 +98,9 @@ class Model {
 
   // 本帧的每一条观测都调用一次（任意板；槽位关联在模型内部完成）。
   // yaw 是板外法线水平朝向角，仅作观测真伪软约束，不参与 ω 回归。
-  void add(double x, double y, double z, double yaw, TimePoint t) {
+  // 返回该观测被接受的物理板槽位（accepted 时 0..N−1，否则 −1），供
+  // 上层按物理板身份维护每板安装几何等参数。
+  int add(double x, double y, double z, double yaw, TimePoint t) {
     if (!has_t0_) {
       t0_ = t;
       has_t0_ = true;
@@ -107,7 +109,14 @@ class Model {
         Sample{x, y, z, yaw, dt_seconds(t, t0_), 0.0, 0.0, 0.0, 0.0, false, false});
     while (window_.size() > kMaxWindow) window_.pop_front();
     refit();
+    if (!accepted_last_add_ || window_.empty()) return -1;
+    const int s = window_.back().slot;
+    return (s >= 0 && s < 8) ? s : -1;
   }
+
+  // 换靶/重置代际计数（每发生一次槽位重锚定或 reset 加 1）：上层据此
+  // 清空随物理板身份绑定的参数（安装几何等）。
+  int generation() const { return generation_; }
 
   // 最近一次 refit 的全部门限是否通过。
   bool valid() const { return valid_; }
@@ -134,6 +143,11 @@ class Model {
   double center_sigma() const { return center_sigma_; }
   double radius_sigma() const { return radius_sigma_; }
   double residual_rms() const { return residual_rms_; }
+  // 物理板 s 的高度偏移（m，相对圆拟合中心 z；未估计过为 0）。物理板
+  // 身份 = 槽位 s（板在 θ+s·2π/N 处），换板不改变各板的高度。
+  double z_offset(int s) const {
+    return (s >= 0 && s < 8 && has_z_[s]) ? z_off_[s] : 0.0;
+  }
 
   // 统一车辆相位（持久锚点外推，跨 refit 连续）。
   double theta_now() const { return theta_ref_; }
@@ -173,6 +187,11 @@ class Model {
     has_theta_ = false;
     accepted_last_add_ = false;
     last_valid_tp_ = TimePoint{};
+    for (int s = 0; s < 8; ++s) {
+      z_off_[s] = 0.0;
+      has_z_[s] = false;
+    }
+    ++generation_;
   }
 
  private:
@@ -186,6 +205,7 @@ class Model {
     double assoc_resid;  // 关联残差（赋值时确定，诊断用）
     bool assigned;
     bool seg_break;      // 本样本相对上一可靠样本断链（gap > kChainGap）
+    int slot = -1;       // 所属物理板槽位（赋值时确定，与高度偏移关联）
   };
 
   static double dt_seconds(TimePoint newer, TimePoint older) {
@@ -232,6 +252,12 @@ class Model {
         theta_sigma_ = 1e9;
         alpha_sigma_ = 1e9;
         hold_s_ = 0.0;
+        ++generation_;  // 换靶：物理板身份作废，上层清空随板参数。
+        // 换靶：每板高度偏移随物理板身份作废。
+        for (int s = 0; s < 8; ++s) {
+          z_off_[s] = 0.0;
+          has_z_[s] = false;
+        }
         for (Sample& smp : window_) {
           smp.assigned = false;
           smp.theta = 0.0;
@@ -365,7 +391,10 @@ class Model {
           const double dx = window_[k].x - cx;
           const double dy = window_[k].y - cy;
           const double dr = std::sqrt(dx * dx + dy * dy) - cr;
-          sum2 += wc[k] * (dr * dr + (window_[k].z - cz) * (window_[k].z - cz));
+          // 圆拟合残差只算水平分量：各板高度可能不同（高低板），z 残差
+          // 由"每板高度偏移"单独估计，不能混进圆拟合门控（会把高低板
+          // 的 z 差误判为拟合失败）。
+          sum2 += wc[k] * dr * dr;
           const double raw = std::atan2(dy, dx);
           if (!has_spread) {
             spread.push_back(raw);
@@ -463,7 +492,19 @@ class Model {
     for (std::size_t k = 0; k < n; ++k) {
       Sample& smp = window_[k];
       if (smp.assigned) {
-        // 已赋值：权重随当前圆心/法线重算，槽位残差保持赋值时的值。
+        // 已赋值：权重随当前圆心/法线重算，槽位残差保持赋值时的值；
+        // 槽位首次赋值后固定（旧样本缺失时按同一公式补算）。
+        if (smp.slot < 0) {
+          const double phi0 =
+              std::atan2(smp.y - center_.y(), smp.x - center_.x());
+          const int n_plates = plate_count_;
+          smp.slot =
+              ((static_cast<int>(std::lround(
+                    wrap_pi(phi0 - smp.theta) * n_plates / (2.0 * kPi))) %
+                n_plates) +
+               n_plates) %
+              n_plates;
+        }
         if (has_center_) {
           const double range =
               std::sqrt(smp.x * smp.x + smp.y * smp.y + smp.z * smp.z);
@@ -508,6 +549,11 @@ class Model {
           smp.gap_s = gap_s;
           smp.seg_break = has_last_good && gap_s > gap_break_s;
           smp.assigned = true;
+          // 物理板槽位（规范化到 [0, N)）：槽位即物理板身份，与相位
+          // 无关——换板只改变"哪块板朝向枪口"，不改变各板的高度偏移。
+          const int n_plates = plate_count_;
+          smp.slot = ((static_cast<int>(std::lround(k_round)) % n_plates) +
+                      n_plates) % n_plates;
           const double assoc_sigma = std::sqrt(
               kAssocSigma * kAssocSigma +
               std::pow(omega_sigma_eff * gap_s, 2) +
@@ -710,6 +756,28 @@ class Model {
       if (!fit_line(false)) return;
     }
 
+    // ---- 每块物理板的高度偏移（稳健估计：该槽位可靠样本 (z − center.z)
+    //      的中位数，EMA 平滑；随物理板身份（槽位 k）维护，不与相位/当前
+    //      朝向板绑定；预测各板位置时使用对应板的高度）----
+    {
+      double zs[8][60];
+      int zs_n[8] = {};
+      for (const Sample& smp : window_) {
+        if (!smp.assigned || smp.slot < 0 || smp.weight < kChainWeightMin)
+          continue;
+        const int s = smp.slot;
+        if (s >= 8 || zs_n[s] >= 60) continue;
+        zs[s][zs_n[s]++] = smp.z - center_.z();
+      }
+      for (int s = 0; s < plate_count_ && s < 8; ++s) {
+        if (zs_n[s] == 0) continue;
+        std::sort(zs[s], zs[s] + zs_n[s]);
+        const double med = zs[s][zs_n[s] / 2];
+        z_off_[s] = has_z_[s] ? 0.7 * z_off_[s] + 0.3 * med : med;
+        has_z_[s] = true;
+      }
+    }
+
     // ---- 6) 接受：更新持久状态 ----
     //     锚点 = 最近可靠样本（θ 跨 refit 连续）。
     const Sample& last_rel = window_[idx.back()];
@@ -764,6 +832,10 @@ class Model {
   double residual_rms_ = 0.0;
   double hold_s_ = 0.0;
   int plate_count_ = 4;
+  int generation_ = 0;  // 换靶/重置代际（上层据此清空随板身份参数）
+  // 每块物理板的高度偏移（相对圆中心 z）与估计标志（随板身份维护）。
+  double z_off_[8] = {};
+  bool has_z_[8] = {};
 
   // fit_line 输出暂存。
   double fit_b0 = 0.0, fit_b1 = 0.0, fit_b2 = 0.0;

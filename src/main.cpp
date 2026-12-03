@@ -1,5 +1,6 @@
 #include "lessons.hpp"
 #include "io_context.hpp"
+#include "pred_err_diag.hpp"
 #include "recovery.hpp"
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
@@ -37,7 +38,10 @@ int main(int argc, char** argv) {
   // 目标丢失恢复状态机：只在 lesson04 无目标输出时接管云台指令
   // （短暂保持→有界搜索→安全退化），与正常跟踪路径互斥。
   training::recovery::Controller recovery;
+  // 旋转靶每发预测误差诊断（/tf 装甲板真值比对）。
+  training::pred_err::Diag pred_err_diag;
   devices.open();
+  pred_err_diag.init(devices.node);
 
   // 录屏版：训练窗口固定为 960x720 放在左上角，右侧留给仿真器。
   // 仿真器窗口保持焦点，训练窗口只作为录制画面。
@@ -150,6 +154,13 @@ int main(int argc, char** argv) {
       // 每张图只发一条命令；没有新图时不发默认 LOST，避免空闲时 ~400 Hz
       // 的 LOST_TARGET 覆盖真实命令。放在画图前，避免可视化延迟开火。
       devices.write(command);
+      // 预测误差诊断：本发命中预测挂起，由 /tf 真值在命中时刻比对。
+      if (command.shoot && command.has_hit_prediction) {
+        pred_err_diag.add_shot(
+            input->ros_image_stamp_ns +
+                static_cast<std::int64_t>(command.hit_due_s * 1e9),
+            command.hit_point_prediction, command.hit_slot);
+      }
 
       ++stat_frames;
       if (target) ++stat_target;
@@ -163,7 +174,8 @@ int main(int argc, char** argv) {
                   << " fire=" << 100.0 * stat_fire / total << "%\n";
       }
 
-      // 250 ms 预测框：和当前检测框不同颜色，方便录屏对比。
+      // 250 ms 预测框：和当前检测框不同颜色，方便录屏对比。整车模式为
+      // 预测板 4 个三维角点的完整透视投影（随姿态变形），中心用十字标出。
       if (tracking.has_prediction) {
         std::vector<cv::Point> predicted_points;
         predicted_points.reserve(tracking.predicted_corners.size());
@@ -178,6 +190,12 @@ int main(int argc, char** argv) {
                     predicted_points[1] + cv::Point(10, -8),
                     cv::FONT_HERSHEY_SIMPLEX, 0.5,
                     cv::Scalar(0, 165, 255), 1, cv::LINE_AA);
+        if (tracking.has_predicted_center) {
+          cv::drawMarker(input->image,
+                         cv::Point(cvRound(tracking.predicted_center.x),
+                                   cvRound(tracking.predicted_center.y)),
+                         cv::Scalar(0, 165, 255), cv::MARKER_CROSS, 12, 2);
+        }
       }
 
       // 任务要求：预测误差显示在画面左下角。

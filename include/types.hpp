@@ -21,7 +21,8 @@ struct CameraCalibration {
 
 struct SensorData {
   cv::Mat image;  // CV_8UC3，BGR，独立拥有像素内存
-  TimePoint timestamp{};
+  TimePoint timestamp{};  // 图像采集时刻（steady 口径，由 ROS 戳减去消息年龄对齐）
+  std::int64_t ros_image_stamp_ns = 0;  // 图像头 ROS 系统时间戳（ns，诊断用）
   Eigen::Quaterniond imu_q = Eigen::Quaterniond::Identity();
   double bullet_speed = 0;  // m/s
   // 与图像时刻匹配的云台自身角度（rad，与命令同参考系）。
@@ -35,6 +36,17 @@ struct Armor {
   bool large_armor = false;
   int class_id = -1;
   double confidence = 0;
+};
+
+// 每块物理装甲板的安装几何（车体坐标系 4 角点，随物理板身份 i 维护）。
+// 车体坐标系：原点 = 旋转中心 C，x 轴 = 统一车辆相位 0 方向（随车体旋
+// 转）；p_world(t) = C + R(θ(t))·p_vehicle。角点顺序与检测一致
+// （左上/右上/右下/左下，面向板外侧看）。has[i]=false 时使用默认矩形
+// 先验（hit_solver::Input.plate_half_width/height）。由 plate_geom::Model
+// 多帧鲁棒估计维护，预测框/命中检查共用同一套角点。
+struct PlateGeometrySet {
+  bool has[8] = {};
+  Eigen::Vector3d corners[8][4] = {};
 };
 
 // 第四讲输出：当前观测时刻的单目标状态。无目标用 std::nullopt 表示。
@@ -67,6 +79,12 @@ struct Target {
   double omega = 0.0;    // 车体 yaw 角速度，rad/s（绕世界系 z 轴）
   double radius = 0.0;   // 装甲板到车心的水平半径，m
   int plate_count = 4;   // 装甲板数（4 块，90° 间隔）
+  // 每块物理板的高度偏移（m，相对车心 z；随物理板身份 i 维护，位置预测/
+  // 弹道交点/命中区域共用同一套三维几何）。
+  double plate_z_offset[4] = {};
+  // 每块物理板的安装几何（车体坐标系角点；has=false 用默认矩形先验）。
+  // 由第四讲 plate_geom::Model 多帧估计，预测框与命中检查共用。
+  PlateGeometrySet plate_geom;
 };
 
 // 第五讲输出：绝对角使用 rad，IO 边界统一转换单位和方向。
@@ -75,5 +93,10 @@ struct Command {
   bool shoot = false;
   double yaw = 0;
   double pitch = 0;
+  // 旋转靶开火诊断（与 /tf 装甲板真值比对预测误差用）。
+  bool has_hit_prediction = false;
+  Eigen::Vector3d hit_point_prediction = Eigen::Vector3d::Zero();  // 世界系命中点（相对云台原点）
+  double hit_due_s = 0.0;  // 从图像时刻到命中时刻的秒数（t_hit 口径）
+  int hit_slot = -1;       // 预测命中的物理板槽位
 };
 }  // namespace training

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model_selector.hpp"
+#include "plate_geometry.hpp"
 #include "rotation_model.hpp"
 #include "types.hpp"
 
@@ -47,6 +48,11 @@ struct TrackingState {
 
   // --- 整车统一相位模型（旋转靶 RM）；独立于单板 CA，不随 reset() 清空 ---
   rotation::Model rotation;
+  // RotationModel 换靶/重置代际（跟踪 rotation.generation()，变化即清空
+  // 随物理板身份绑定的安装几何）。
+  int rotation_generation = -1;
+  // 整车模型驱动的每板安装几何（车体坐标系角点，随物理板身份持久）。
+  plate_geom::Model plate_geom;
 
   // --- 模型选择器（按整车角速度 + 迟滞选择 CA/RM 分支）---
   // 只决定输出走哪条分支，不修改任何滤波器状态。
@@ -57,6 +63,9 @@ struct TrackingState {
   double prediction_horizon = 0.25;
   bool has_prediction = false;
   std::array<cv::Point2f, 4> predicted_corners{};
+  // 预测板中心（整车模式为板中心三维角点投影的板心；画面标注用）。
+  bool has_predicted_center = false;
+  cv::Point2f predicted_center{};
   bool has_prediction_error = false;
   double last_prediction_error = 0.0;  // m，预测位置与 250 ms 后测量位置的差
 
@@ -89,6 +98,8 @@ struct TrackingState {
 
     has_prediction = false;
     predicted_corners.fill(cv::Point2f(0.0f, 0.0f));
+    has_predicted_center = false;
+    predicted_center = cv::Point2f(0.0f, 0.0f);
     has_prediction_error = false;
     last_prediction_error = 0.0;
     has_reprojection_error = false;

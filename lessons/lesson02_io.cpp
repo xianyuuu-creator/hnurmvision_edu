@@ -76,6 +76,7 @@ std::optional<SensorData> IoContext::read() {
   const auto age = std::chrono::nanoseconds(
       (now_ros_time - image_ros_time).nanoseconds());
   data.timestamp = Clock::now() - age;
+  data.ros_image_stamp_ns = image_ros_time.nanoseconds();  // 诊断：与 /tf 真值比对用
 
   // 时间同步（修复 C10 世界坐标漂移）：图像与 VisionRecvData 都带仿真器
   // 时钟的时间戳，直接以秒为单位匹配；按图像采集时刻在姿态历史中

@@ -1,3 +1,4 @@
+#include "hit_solver.hpp"
 #include "lessons.hpp"
 
 #include <algorithm>
@@ -105,6 +106,9 @@ struct Observation {
   Eigen::Vector3d p_gimbal = Eigen::Vector3d::Zero();
   Eigen::Vector3d p_world = Eigen::Vector3d::Zero();
   std::array<cv::Point2f, 4> corners{};
+  // PnP 位姿下的 4 角点世界坐标（左上/右上/右下/左下，与检测角点序
+  // 一致），供整车模型安装几何估计（反变换到车体坐标系）。
+  std::array<Eigen::Vector3d, 4> corners_world{};
   double reprojection_error = 0.0;   // px
   double area = 0.0;                 // px^2，用于第一帧选最大目标
   double world_yaw = 0.0;            // 板外法线的水平朝向角，rad，指向相机一侧
@@ -186,6 +190,26 @@ std::optional<Observation> observe_armor(const Armor& armor,
   const Eigen::Vector3d normal_map = q * normal_model;
   const Eigen::Vector3d normal_world = map_to_world() * normal_map;
   observation.world_yaw = std::atan2(normal_world.y(), normal_world.x());
+
+  // 4 角点世界坐标（与板中心同一变换链，PnP 位姿下的板几何观测），
+  // 供整车模型安装几何估计（检测只校正模型参数，不替换预测几何）。
+  {
+    Eigen::Matrix3d rot_cam;
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) rot_cam(r, c) = rotation.at<double>(r, c);
+    const auto to_world = [&](const Eigen::Vector3d& p_cam_local) {
+      const Eigen::Vector3d p_g =
+          calibration.camera_to_gimbal * p_cam_local +
+          calibration.camera_to_gimbal_translation;
+      return map_to_world() * (q * (gimbal_to_model() * p_g));
+    };
+    for (std::size_t i = 0; i < armor_object_points().size() && i < 4; ++i) {
+      const cv::Point3f& obj = armor_object_points()[i];
+      const Eigen::Vector3d p_obj(obj.x, obj.y, obj.z);
+      observation.corners_world[i] =
+          to_world(rot_cam * p_obj + to_eigen(observation.tvec));
+    }
+  }
 
   return observation;
 }
@@ -319,6 +343,7 @@ Eigen::Vector3d plate_direction(double phi) {
 // 可见板上、目标身份连续；velocity/acceleration 为 0——旋转板的线性
 // 外推无意义，命中时刻预测由第五讲 hit_solver 承担。
 std::optional<Target> vehicle_target(const rotation::Model& rm,
+                                     const plate_geom::Model& plate_model,
                                      TimePoint timestamp, bool fresh) {
   if (!rm.predict_ok(timestamp)) return std::nullopt;
   Target target;
@@ -350,47 +375,79 @@ std::optional<Target> vehicle_target(const rotation::Model& rm,
   target.rm_theta_sigma = rm.theta_sigma();
   target.rm_center_sigma = rm.center_sigma();
   target.rm_radius_sigma = rm.radius_sigma();
+  // 每块物理板的高度偏移（随物理板身份，与位置预测/弹道同一套几何）。
+  for (int i = 0; i < 4 && i < target.plate_count; ++i) {
+    target.plate_z_offset[i] = rm.z_offset(i);
+  }
+  // 每块物理板的安装几何（车体坐标系角点，随板身份持久；预测框/
+  // hit_solver/弹道命中判定共用）。
+  plate_model.export_set(target.plate_geom, target.plate_count);
   return target;
 }
 
-// 整车模式的预测框：预测"horizon 后最正对枪口的板"的世界位置并投影；
-// 直接用 vehicle_target 的统一车辆状态，保证画面与瞄准用同一套状态。
+// 整车模式的预测框：预测 horizon 后最正对枪口的板，把该板 4 个三维角点
+// 经 世界→相机→内参 完整透视投影到画面。角点来自整车模型安装几何
+// （plate_geom::Model 按物理板身份多帧估计；未收敛时用默认矩形先验），
+// 与 hit_solver::plate_pose 同一套角点/同一预测姿态——预测四边形随板
+// 姿态正确变形（侧对时透视缩短、宽高比/梯形随朝向变化），不是当前检测
+// 框的平移复制，检测观测只校正模型参数。相机位姿用当前帧 imu_q 近似
+// （显示口径，不影响三维瞄准）。
 void draw_vehicle_prediction(TrackingState& state, const Target& vt,
-                             const Observation& observation,
                              const Eigen::Quaterniond& q,
                              const CameraCalibration& calibration) {
   state.has_prediction = false;
+  state.has_predicted_center = false;
   double horizon = state.prediction_horizon;
   if (!std::isfinite(horizon) || horizon <= 0.0) horizon = 0.25;
 
-  const Eigen::Vector3d center = vt.center;
-  const double theta_now = vt.yaw;
-  const double theta_pred = theta_now + vt.omega * horizon;
-  const Eigen::Vector3d center_pred =
-      center + vt.center_velocity * horizon;
-
-  // 预测时刻最正对枪口（云台原点，近似）的板。
+  // 预测时刻最正对枪口（云台原点，近似）的板（与既有显示口径一致）。
+  const double theta_pred =
+      vt.yaw + vt.omega * horizon + 0.5 * vt.rm_alpha * horizon * horizon;
+  const Eigen::Vector3d center_pred = vt.center + vt.center_velocity * horizon;
   const double phi_shoot = std::atan2(-center_pred.y(), -center_pred.x());
   const int slot = static_cast<int>(std::lround(
       wrap_pi(phi_shoot - theta_pred) * vt.plate_count / (2.0 * kPi)));
-  const double phi_plate = theta_pred + slot * 2.0 * kPi / vt.plate_count;
-  const Eigen::Vector3d predicted_position =
-      center_pred + vt.radius * plate_direction(phi_plate);
 
-  if (!predicted_position.allFinite()) return;
-  const Eigen::Vector3d predicted_camera =
-      world_to_camera(predicted_position, q, calibration);
-  const cv::Point2f current_pixel =
-      project_camera_point(to_eigen(observation.tvec), calibration);
-  if (predicted_camera.z() > 0.05) {
-    const cv::Point2f predicted_pixel =
-        project_camera_point(predicted_camera, calibration);
-    const cv::Point2f shift = predicted_pixel - current_pixel;
-    if (std::isfinite(shift.x) && std::isfinite(shift.y)) {
-      for (std::size_t i = 0; i < observation.corners.size(); ++i) {
-        state.predicted_corners[i] = observation.corners[i] + shift;
-      }
-      state.has_prediction = true;
+  // 与命中检查同一套几何：整车模型安装角点（或默认矩形先验）。
+  hit_solver::Input g_in;
+  g_in.center = vt.center;
+  g_in.center_velocity = vt.center_velocity;
+  g_in.theta_now = vt.yaw;
+  g_in.omega = vt.omega;
+  g_in.alpha = vt.rm_alpha;
+  g_in.radius = vt.radius;
+  g_in.plate_count = vt.plate_count;
+  for (int i = 0; i < 8; ++i) g_in.plate_z_offset[i] =
+      (i < 4) ? vt.plate_z_offset[i] : 0.0;
+  g_in.geom = vt.plate_geom;
+  const hit_solver::PlatePose g = hit_solver::plate_pose(g_in, horizon, slot);
+
+  // 4 角点完整透视投影（角点序与检测一致：左上/右上/右下/左下）。
+  std::array<cv::Point2f, 4> pixels{};
+  bool all_ok = true;
+  for (std::size_t i = 0; i < 4; ++i) {
+    const Eigen::Vector3d cam = world_to_camera(g.corners[i], q, calibration);
+    if (!(cam.z() > 0.05)) {
+      all_ok = false;
+      break;
+    }
+    pixels[i] = project_camera_point(cam, calibration);
+    if (!std::isfinite(pixels[i].x) || !std::isfinite(pixels[i].y)) {
+      all_ok = false;
+      break;
+    }
+  }
+  if (!all_ok) return;
+  state.predicted_corners = pixels;
+  state.has_prediction = true;
+
+  // 预测中心（板中心投影，画面标注用）。
+  const Eigen::Vector3d center_cam = world_to_camera(g.position, q, calibration);
+  if (center_cam.z() > 0.05) {
+    const cv::Point2f cp = project_camera_point(center_cam, calibration);
+    if (std::isfinite(cp.x) && std::isfinite(cp.y)) {
+      state.predicted_center = cp;
+      state.has_predicted_center = true;
     }
   }
 }
@@ -593,9 +650,21 @@ std::optional<Target> lesson04_tracking(
   //     输出分支；rm_ready = 模型可做有界预测，是进入/保持 RM 的必要
   //     条件（过期即退回 CA）。板数 N 由车辆模型配置读入。
   state.rotation.set_plate_count(kPlateCount);
+  // 换靶/重置代际变化 → 物理板身份作废：清空随板安装几何。
+  if (state.rotation_generation != state.rotation.generation()) {
+    state.rotation_generation = state.rotation.generation();
+    state.plate_geom.reset();
+  }
   for (const Observation& o : observations) {
-    state.rotation.add(o.p_world.x(), o.p_world.y(), o.p_world.z(),
-                       o.world_yaw, timestamp);
+    const int slot = state.rotation.add(o.p_world.x(), o.p_world.y(),
+                                        o.p_world.z(), o.world_yaw, timestamp);
+    // 槽位关联被接受的观测 → 反变换到车体坐标系，校正该物理板的安装
+    // 几何（检测只校正模型参数；拒帧/丢检/换板都不重置）。
+    if (slot >= 0) {
+      state.plate_geom.update(slot, o.corners_world.data(),
+                              state.rotation.center(),
+                              state.rotation.theta_at(timestamp), kPlateCount);
+    }
   }
   state.model_selector.update(state.rotation.omega(),
                               state.rotation.predict_ok(timestamp));
@@ -608,7 +677,7 @@ std::optional<Target> lesson04_tracking(
   // RM 分支统一输出：整车状态唯一由旋转模型给出；position 为当前最正对
   // 枪口的板，保证 CA↔RM 切换时目标身份连续。
   const auto rm_target = [&](bool fresh) -> std::optional<Target> {
-    return vehicle_target(state.rotation, timestamp, fresh);
+    return vehicle_target(state.rotation, state.plate_geom, timestamp, fresh);
   };
   if (observations.empty()) {
     mark_missed(state, timestamp);
@@ -723,7 +792,7 @@ std::optional<Target> lesson04_tracking(
   // 4.5 RM 分支接管输出（预测框换用整车预测）；CA 分支保持 CA 输出。
   if (rm_mode) {
     if (auto vt = rm_target(true)) {
-      draw_vehicle_prediction(state, *vt, observation, q, calibration);
+      draw_vehicle_prediction(state, *vt, q, calibration);
       if (kDebugPrint) print_rm_debug(state.rotation, state);
       return vt;
     }
