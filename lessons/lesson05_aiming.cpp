@@ -183,6 +183,7 @@ const char* fire_reason_name(FireOffReason r) {
 const char* rf_phase_name(rotating_fire::FirePhase p) {
   switch (p) {
     case rotating_fire::FirePhase::SWITCHING: return "SWITCHING";
+    case rotating_fire::FirePhase::WAITING: return "WAITING";
     case rotating_fire::FirePhase::AIMING: return "AIMING";
     case rotating_fire::FirePhase::READY: return "READY";
     case rotating_fire::FirePhase::FIRING: return "FIRING";

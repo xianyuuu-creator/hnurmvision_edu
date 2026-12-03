@@ -200,8 +200,15 @@ inline void eval_plate(const Input& in, double lead, int slot,
       }
     }
   }
+  // 可见性门（正反面/车体遮挡由三维几何判定）：板背面或被车体遮挡时
+  // 弹丸物理上打不到该板（入射角门只挡背面板；此处把"车身另一侧"也
+  // 纳入命中判定，与画面可见性同一几何口径）。
+  const Eigen::Vector3d center_lead = in.center + in.center_velocity * lead;
+  const bool visible =
+      plate_geom::visibility_of(g.corners, muzzle, center_lead) ==
+      plate_geom::Visibility::VISIBLE;
   if (out_impact) *out_impact = impact;
-  if (out_intersection_ok) *out_intersection_ok = inter_ok && inside;
+  if (out_intersection_ok) *out_intersection_ok = inter_ok && inside && visible;
 }
 
 // 逐板可命中性评估 + 命中板身份锁定：命中时刻位置、法线、射线-板面

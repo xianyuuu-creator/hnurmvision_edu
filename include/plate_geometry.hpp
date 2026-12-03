@@ -154,6 +154,54 @@ class Model {
   Plate plates_[8];
 };
 
+// ---- 板可见性（正反面 + 车体遮挡，全部由三维几何判定）----
+// 观察者（相机/枪口）能否看到该板正面。n_front = (c1−c0)×(c3−c0)
+// （与 hit_solver::plate_pose 同一正面法线约定，指向枪一侧；外法线
+// u(φ) 则相反）。vehicle_center 为车体旋转中心（同一世界系），作为
+// 正反面/遮挡判定的参考点（不能用板自身中心：板中心相对车心有径向
+// 偏移，侧对附近会把边界带歪 ~4°）。判定：
+//   BACKFACE：观察者位于板背面半空间（正面法线背离观察者）；
+//   OCCLUDED：观察者不在车体径向外侧半空间（板在车身另一侧，被车体/
+//             对面板遮挡；径向外侧 = 正面法线水平分量的反方向）；
+//   INVALID ：角点退化（零面积/非有限）。
+// 侧对相机时投影四边形天然缩成一条线，可见性仍按三维几何判定，不设
+// 人为最小宽度。
+enum class Visibility {
+  INVALID,   // 角点退化/非有限
+  BACKFACE,  // 观察者在板背面（正面法线背离观察者）
+  OCCLUDED,  // 板在车身远侧（被车体遮挡）
+  VISIBLE,   // 正面可见
+};
+
+inline Visibility visibility_of(const Eigen::Vector3d corners_world[4],
+                                const Eigen::Vector3d& observer,
+                                const Eigen::Vector3d& vehicle_center) {
+  if (!observer.allFinite() || !vehicle_center.allFinite())
+    return Visibility::INVALID;
+  for (int k = 0; k < 4; ++k) {
+    if (!corners_world[k].allFinite()) return Visibility::INVALID;
+  }
+  const Eigen::Vector3d n = (corners_world[1] - corners_world[0])
+                                .cross(corners_world[3] - corners_world[0]);
+  const double area = n.norm();
+  if (!(area > 1e-9)) return Visibility::INVALID;
+  const Eigen::Vector3d n_hat = n / area;
+  // 正反面：观察者必须在板正面半空间（n_hat 指向枪一侧，故背离观察者
+  // 即背面板）；参考点取车心，避免板中心径向偏移扭曲侧对边界。
+  if (n_hat.dot(observer - vehicle_center) >= 0.0)
+    return Visibility::BACKFACE;
+  // 遮挡：观察者必须在车体径向外侧半空间。径向外侧 = 正面法线水平分量
+  // 的反方向（外法线 u(φ) 的水平分量）；板面近似水平（法线无水平分量）
+  // 时无法判定遮挡，跳过该项。
+  const double nx = std::hypot(n_hat.x(), n_hat.y());
+  if (nx > 1e-6) {
+    const Eigen::Vector3d outward(-n_hat.x() / nx, -n_hat.y() / nx, 0.0);
+    if (outward.dot(observer - vehicle_center) <= 0.0)
+      return Visibility::OCCLUDED;
+  }
+  return Visibility::VISIBLE;
+}
+
 // 车体坐标系角点 → 未来 lead 时刻的世界角点（T_world_vehicle(t)，统一
 // 相位模型外推）。center_w 为 lead 时刻的旋转中心（含车心平移，若为 0
 // 平移则传 center 即可）。预测框与 hit_solver::plate_pose 共用本函数。

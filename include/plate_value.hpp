@@ -5,11 +5,15 @@
 // 第一步（滚动时域优化）：
 //   S_stay     ：继续攻击锁定板 A（射击周期内可行即射，价值 = Σ P_hit）；
 //   S_switch(j,τ)：继续攻击 A 至 τ，再转向板 j（转动期间板继续旋转，
-//                 转向时间与到达后弹道解耦合迭代），随后攻击 j 至窗口末。
-// 价值 = 窗口内 Σ P_hit（预期伤害）；P_hit 用真实预测四边形估计：板面
-// 射线求交 + 角点四边形命中区域 + 入射角软截断 × 板面内命中概率（命中
-// 点误差 = 模型不确定度 aim_sigma ⊕ 云台误差）。不再以投影面积/面积差/
-// 固定面积阈值作为选板依据。
+//                 转向时间与到达后弹道解耦合迭代），随后攻击 j 至窗口末，
+//                 价值扣切换成本 kSwitchCost；
+//   S_wait(τ_w)：暂时等待 τ_w（停火但云台按 A 弹道解追踪），随后攻击 A
+//                 至窗口末——停火不占射击周期，把后续 10 Hz 发射网格重新
+//                 对齐到 A 的有利相位。
+// 价值 = 窗口内 Σ P_hit（预期伤害）/窗口时长；P_hit 用真实预测四边形
+// 估计：板面射线求交 + 角点四边形命中区域 + 入射角软截断 × 板面内命中
+// 概率（命中点误差 = 模型不确定度 aim_sigma ⊕ 云台误差）。不以投影面积/
+// 面积差/固定面积阈值作为选板依据。
 //
 // 时间链（各项只出现一次）：t_fire = latency + τ + T_g + t_launch，
 // t_hit = t_fire + t_flight（solve_slot 的 fire_offset = τ + T_g +
@@ -18,7 +22,11 @@
 // 切换稳定性：候选策略收益需超过继续攻击 kSwitchValueMargin 且连续
 // kSwitchConfirmFrames 帧确认（价值滞回）；开始转向后必须完成该次切换
 // （TURNING 期目标槽位锁定，瞬时角度不得重新夺回）；完成后进入
-// kSwitchCooldown 冷却。物理板身份 = 槽位（随物理板绑定，换板不换身份）。
+// kSwitchCooldown 冷却。等待策略同确认机制（WAITING 期锁定停火时长）。
+// 物理板身份 = 槽位（随物理板绑定，换板不换身份）。A 当前不可行时不再
+// 无条件转下一块板：滚动价值里"继续攻击"已含等待 A 重新可命中的射击
+// （不可行帧 P_hit=0），紧急切换只在转向下一块板的价值确实更高时发生
+// （A 即将转回正对时不得放弃 A）。
 //
 #include "hit_solver.hpp"
 #include "types.hpp"
@@ -47,6 +55,8 @@ constexpr double kFireInterval = 0.10;        // s，射击周期（与 rotating
 constexpr double kSwitchTauMax = 0.6;         // s，切换启动等待 τ 搜索上界
 constexpr double kSwitchTauStep = 0.10;       // s，τ 网格步长
 constexpr double kSwitchValueMargin = 0.10;   // 预期伤害份额，切换收益滞回
+constexpr double kSwitchCost = 0.06;          // 预期伤害份额，切换成本（转动风险/身份
+                                              // 转移，价值函数中扣除；待仿真标定）
 constexpr int kSwitchConfirmFrames = 3;       // 连续确认帧数
 constexpr double kSwitchCooldown = 0.30;      // s，切换冷却（防振荡）
 constexpr int kStartConfirmFrames = 3;        // 启动确认帧（提前量计入 τ*）
@@ -247,9 +257,18 @@ inline double attack_value(const hit_solver::Input& hs, const Input& in,
   return v;
 }
 
+// 等待 τ_w 后攻击板 slot_a（暂时等待：不转向，等待期停火、云台按 A 的
+// 弹道解追踪）。停火期间不占 10 Hz 射击周期，等待结束后立刻恢复发射——
+// 把发射网格重新对齐到 A 的有利相位（攻击价值即从 τ_w 起的网格 Σ P_hit）。
+// 切换目标板必须保留车体状态/安装几何：本函数不触碰任何几何参数。
+inline double wait_value(const hit_solver::Input& hs, const Input& in,
+                         int slot_a, double tau_w, double gimbal_err_rad) {
+  return attack_value(hs, in, slot_a, tau_w, kWindowS, gimbal_err_rad);
+}
+
 // 等待 τ 后转向板 j 的总价值：等待期攻击 A（[0, τ]，云台按 A 的弹道解
-// 追踪）+ 转动 + 攻击 j（[τ+T_g, W]）。返回 <0 表示该候选不可行
-// （转动时间迭代未收敛等）。
+// 追踪）+ 转动 + 攻击 j（[τ+T_g, W]），扣切换成本 kSwitchCost。返回 <0
+// 表示该候选不可行（转动时间迭代未收敛等）。
 inline double switch_value(const Input& in, const hit_solver::Input& hs,
                            int slot_a, int slot_j, double tau,
                            double gimbal_err_rad) {
@@ -266,7 +285,7 @@ inline double switch_value(const Input& in, const hit_solver::Input& hs,
   if (!tp.ok) return -1.0;
   double v = attack_value(hs, in, slot_a, 0.0, tau, gimbal_err_rad);
   v += attack_value(hs, in, slot_j, tau + tp.t_turn, kWindowS, gimbal_err_rad);
-  return v;
+  return v - kSwitchCost;
 }
 
 // ---- 预测换板状态机（滚动时域决策 + 切换滞回 + 身份锁定）----
@@ -275,8 +294,9 @@ class SwitchController {
  public:
   enum class Phase {
     IDLE,     // 未锁定 / RM 不可信：交回调用方重新选板
-    ATTACK,   // 攻击 A；每帧滚动重算最优策略
+    ATTACK,   // 攻击 A；每帧滚动重算最优策略（继续攻击/切换/等待）
     TURNING,  // 已锁定 B：云台连续转向 B 的预测位置（不可被瞬时角度夺回）
+    WAITING,  // 计划内停火等待：云台继续按 A 弹道解追踪，锁定停火时长
   };
 
   void reset() {
@@ -285,12 +305,15 @@ class SwitchController {
     slot_b_ = -1;
     last_dir_ = 0;
     turn_rem_ = 0.0;
+    wait_rem_ = 0.0;
     start_confirm_ = 0;
     switch_confirm_ = 0;
     switch_candidate_ = -1;
+    wait_confirm_ = 0;
     cooldown_left_ = 0.0;
     last_plan_delay_ = 0.0;
     last_value_margin_ = 0.0;
+    planned_next_slot_ = -1;
   }
   void set_locked(int slot) {
     if (slot < 0) return;
@@ -298,9 +321,11 @@ class SwitchController {
     slot_b_ = -1;
     phase_ = Phase::ATTACK;
     turn_rem_ = 0.0;
+    wait_rem_ = 0.0;
     start_confirm_ = 0;
     switch_confirm_ = 0;
     switch_candidate_ = -1;
+    wait_confirm_ = 0;
     cooldown_left_ = 0.0;
   }
   bool locked() const { return slot_a_ >= 0 && phase_ != Phase::IDLE; }
@@ -308,9 +333,13 @@ class SwitchController {
   int slot_a() const { return slot_a_; }
   int slot_b() const { return slot_b_; }
   double turn_remaining() const { return turn_rem_; }
+  double wait_remaining() const { return wait_rem_; }
   double cooldown_left() const { return cooldown_left_; }
   double last_plan_delay() const { return last_plan_delay_; }  // 最近计划 τ*（诊断）
   double last_value_margin() const { return last_value_margin_; }  // 切换收益（诊断）
+  // 提前规划下一块板：最近一次滚动决策给出的下一目标板槽位（-1 = 暂无）。
+  // 规划在攻击 A 期间每帧维护，云台在 τ* 到期时开始转向准备。
+  int planned_next_slot() const { return planned_next_slot_; }
 
   // 每帧调用（RM 接管中）。输出本帧应瞄准的槽位与额外开火延迟
   // （TURNING 期 = 剩余转动时间，用于把瞄准点预测到到达时刻）。
@@ -335,24 +364,25 @@ class SwitchController {
     if (cooldown_left_ > 0.0) {
       cooldown_left_ = std::max(0.0, cooldown_left_ - std::max(dt, 0.0));
     }
+    // 云台误差代理：当前对 A 命中时刻瞄准点的跟踪误差（p_hit 内与期望
+    // 1σ kGimbalErrSigma 取大者）。
+    double gimbal_err = kGimbalErrSigma;
+    {
+      const hit_solver::Result r_now =
+          hit_solver::solve_slot(hs, slot_a_, in.fire_launch_delay);
+      if (r_now.ok) {
+        gimbal_err = std::max(
+            gimbal_err,
+            std::hypot(
+                wrap_pi(std::atan2(r_now.aim_point.y(), r_now.aim_point.x()) -
+                        in.gimbal_bearing_rad),
+                r_now.pitch_angle - in.gimbal_pitch_rad));
+      }
+    }
 
     if (phase_ == Phase::ATTACK) {
-      // ---- 滚动时域决策：比较继续攻击 A 与各板切换策略 ----
-      // 云台误差代理：当前对 A 命中时刻瞄准点的跟踪误差（p_hit 内与
-      // 期望 1σ kGimbalErrSigma 取大者）。
-      double gimbal_err = kGimbalErrSigma;
-      {
-        const hit_solver::Result r_now =
-            hit_solver::solve_slot(hs, slot_a_, in.fire_launch_delay);
-        if (r_now.ok) {
-          gimbal_err = std::max(
-              gimbal_err,
-              std::hypot(
-                  wrap_pi(std::atan2(r_now.aim_point.y(), r_now.aim_point.x()) -
-                          in.gimbal_bearing_rad),
-                  r_now.pitch_angle - in.gimbal_pitch_rad));
-        }
-      }
+      // ---- 滚动时域决策：同时评估继续攻击 A、切换到各板（启动延迟 τ）、
+      //      暂时等待（停火 τ_w）三种动作，只执行当前最优动作的第一步 ----
       const double v_stay = attack_value(hs, in, slot_a_, 0.0, kWindowS,
                                          gimbal_err);
       double best_v = v_stay;
@@ -370,14 +400,37 @@ class SwitchController {
           }
         }
       }
-      last_value_margin_ = best_v - v_stay;
+      // 等待候选（τ_w > 0 才有意义；τ_w = 0 与 stay 等价）。停火期间
+      // 不占 10 Hz 射击周期，等待把发射网格对齐到 A 的有利相位。
+      double best_wait_v = -1.0;
+      double best_wait_tau = 0.0;
+      for (double tau_w = kSwitchTauStep; tau_w <= kSwitchTauMax + 1e-9;
+           tau_w += kSwitchTauStep) {
+        const double v = wait_value(hs, in, slot_a_, tau_w, gimbal_err);
+        if (v > best_wait_v) {
+          best_wait_v = v;
+          best_wait_tau = tau_w;
+        }
+      }
+      last_value_margin_ = std::max(best_v, best_wait_v) - v_stay;
       last_plan_delay_ = best_j >= 0 ? best_tau : 0.0;
-      // 紧急：A 的当前命中已不可行 → 立即切换（不受确认/冷却限制）。
+      // 提前规划下一块板：攻击 A 期间每帧维护最优下一板与其启动延迟，
+      // τ* 到期时云台开始转向准备（见启动条件）。
+      planned_next_slot_ = best_j;
+      // 紧急：A 的当前命中已不可行。不再无条件转下一块板——继续攻击的
+      // 价值已含等待 A 重新可命中的射击（不可行帧 P_hit=0），紧急切换
+      // 只在"立即转向下一块板"的价值确实更高时免确认启动；A 即将转回
+      // 正对时继续按 stay/wait 计划执行，不得放弃 A。
       const hit_solver::Result ra =
           hit_solver::solve_slot(hs, slot_a_, in.fire_launch_delay);
-      const bool emergency = !ra.feasible;
-      // 价值滞回 + 连续确认：候选收益需超过继续攻击的伤害份额并保持
-      // 连续 kSwitchConfirmFrames 帧，防边界带反复抢占。
+      bool emergency = false;
+      if (!ra.feasible) {
+        const double v_em = switch_value(in, hs, slot_a_,
+                                         next_slot(in, slot_a_), 0.0,
+                                         gimbal_err);
+        emergency = v_em > v_stay + kSwitchValueMargin;
+      }
+      // 切换候选确认：价值滞回 + 连续确认（防边界带反复抢占）。
       if (best_j >= 0 && best_v - v_stay > kSwitchValueMargin) {
         if (switch_candidate_ == best_j) {
           ++switch_confirm_;
@@ -388,6 +441,12 @@ class SwitchController {
       } else {
         switch_candidate_ = -1;
         switch_confirm_ = 0;
+      }
+      // 等待候选确认（同滞回/确认机制；与切换候选并存时切换优先）。
+      if (best_wait_v > v_stay + kSwitchValueMargin) {
+        ++wait_confirm_;
+      } else {
+        wait_confirm_ = 0;
       }
       // 启动条件：τ* 落在确认帧提前量内（确认完成时仍不晚于最优启动），
       // 冷却期内不再次切换。
@@ -413,10 +472,35 @@ class SwitchController {
           start_confirm_ = 0;
           switch_confirm_ = 0;
           switch_candidate_ = -1;
+          wait_confirm_ = 0;
           cooldown_left_ = kSwitchCooldown;
           *out_slot = slot_b_;
           *out_fire_offset = turn_rem_;
         }
+      } else if (wait_confirm_ >= kSwitchConfirmFrames &&
+                 cooldown_left_ <= 0.0) {
+        // 暂时等待：锁定停火时长（计划第一步），云台继续按 A 弹道解追踪。
+        phase_ = Phase::WAITING;
+        wait_rem_ = best_wait_tau;
+        wait_confirm_ = 0;
+        *out_slot = slot_a_;
+        *out_fire_offset = 0.0;
+      }
+      return phase_;
+    }
+
+    if (phase_ == Phase::WAITING) {
+      // 计划内停火等待：目标槽位不变（物理板身份锁定），云台继续追踪 A。
+      wait_rem_ = std::max(0.0, wait_rem_ - std::max(dt, 0.0));
+      *out_slot = slot_a_;
+      *out_fire_offset = 0.0;
+      const hit_solver::Result ra =
+          hit_solver::solve_slot(hs, slot_a_, in.fire_launch_delay);
+      // 等待期间 A 不可行（或等待结束）：交回 ATTACK 滚动决策，由价值
+      // 比较决定紧急切换还是继续按 stay/wait 计划执行。
+      if (!ra.feasible || wait_rem_ <= 0.0) {
+        phase_ = Phase::ATTACK;
+        wait_confirm_ = 0;
       }
       return phase_;
     }
@@ -451,12 +535,15 @@ class SwitchController {
   int slot_b_ = -1;
   int last_dir_ = 0;
   double turn_rem_ = 0.0;
-  int start_confirm_ = 0;       // 启动切换的连续确认帧数
-  int switch_confirm_ = 0;      // 候选板价值优势连续确认帧数
-  int switch_candidate_ = -1;   // 待确认的更优板
-  double cooldown_left_ = 0.0;  // s，切换冷却剩余
-  double last_plan_delay_ = 0.0;   // 最近一次计划启动延迟（诊断）
-  double last_value_margin_ = 0.0; // 最近一次切换收益（诊断）
+  double wait_rem_ = 0.0;         // s，等待剩余（WAITING 期锁定）
+  int start_confirm_ = 0;         // 启动切换的连续确认帧数
+  int switch_confirm_ = 0;        // 候选板价值优势连续确认帧数
+  int switch_candidate_ = -1;     // 待确认的更优板
+  int wait_confirm_ = 0;          // 等待策略价值优势连续确认帧数
+  double cooldown_left_ = 0.0;    // s，切换冷却剩余
+  double last_plan_delay_ = 0.0;      // 最近一次计划启动延迟（诊断）
+  double last_value_margin_ = 0.0;    // 最近一次最优动作收益（诊断）
+  int planned_next_slot_ = -1;        // 最近一次计划的下一板槽位（诊断）
 };
 
 }  // namespace plate_value

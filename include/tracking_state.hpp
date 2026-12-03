@@ -69,6 +69,19 @@ struct TrackingState {
   bool has_prediction_error = false;
   double last_prediction_error = 0.0;  // m，预测位置与 250 ms 后测量位置的差
 
+  // --- 整车模式三板并行预测（每次整车状态更新后同时预测全部板）---
+  // 每块物理板在预测时刻的投影轮廓 + 物理身份（槽位）+ 可见性（三维
+  // 几何判定：正反面/车体遮挡）；身份 = 槽位，跨帧/换板/丢检不变。
+  struct PlatePrediction {
+    bool has = false;      // 本帧投影成功（4 角点全部在相机前方）
+    int slot = -1;         // 物理板身份（槽位）
+    std::array<cv::Point2f, 4> corners{};
+    bool has_center = false;
+    cv::Point2f center{};
+    plate_geom::Visibility visibility = plate_geom::Visibility::INVALID;
+  };
+  std::array<PlatePrediction, 8> plate_predictions{};
+
   // --- 录屏/答辩用的 PnP 自检数据 ---
   bool has_reprojection_error = false;
   double last_reprojection_error = 0.0;  // px
@@ -100,6 +113,7 @@ struct TrackingState {
     predicted_corners.fill(cv::Point2f(0.0f, 0.0f));
     has_predicted_center = false;
     predicted_center = cv::Point2f(0.0f, 0.0f);
+    plate_predictions.fill(PlatePrediction{});
     has_prediction_error = false;
     last_prediction_error = 0.0;
     has_reprojection_error = false;

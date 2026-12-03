@@ -66,6 +66,8 @@ constexpr double kFireLaunchDelay = 0.0;         // s
 
 enum class FirePhase {
   SWITCHING,  // 换板：云台转向下一块板（计划内停火）
+  WAITING,    // 等待：滚动决策选择暂时停火（云台继续追踪 A；停火不占
+              // 射击周期，等待结束后立刻恢复 10 Hz 发射节奏）
   AIMING,     // 瞄准：云台未对准真实瞄准点（或帧中断）
   READY,      // 待发：已对准但弹道/预测/残余角速度瞬时未过
   FIRING,     // 持续射击：全部条件满足，本帧发出开火
@@ -233,6 +235,8 @@ class Controller {
     // ---- 4) 视线角速度前馈 + 开火状态机（进入/保持双阈值滞回）----
     const bool switching =
         sw_phase == plate_value::SwitchController::Phase::TURNING;
+    const bool waiting =
+        sw_phase == plate_value::SwitchController::Phase::WAITING;
     const bool keep = was_firing_;
     double aim_yaw = 0.0;
     double aim_pitch = 0.0;
@@ -280,6 +284,10 @@ class Controller {
     bool shoot = false;
     if (switching) {
       phase_ = FirePhase::SWITCHING;
+      out.stop_reason = StopReason::NONE;
+    } else if (waiting) {
+      // 计划内等待：停火但不重置射击计时——等待结束立即恢复 10 Hz 节奏。
+      phase_ = FirePhase::WAITING;
       out.stop_reason = StopReason::NONE;
     } else if (stable_ < kFireStableFrames) {
       phase_ = FirePhase::AIMING;

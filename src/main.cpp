@@ -198,6 +198,46 @@ int main(int argc, char** argv) {
         }
       }
 
+      // 整车模式三板并行预测：每块物理板在预测时刻的投影轮廓 + 物理身份
+      // + 可见性。与当前观测不同样式（观测 = 绿色框 + 红角点；预测 = 各板
+      // 专属颜色细框 + 身份/可见性标签）；最正对枪口的板用上面的橙色粗框
+      // + 十字标出。侧对相机时轮廓天然透视缩短成接近一条线，不设最小宽度。
+      {
+        static const cv::Scalar kPlateColors[8] = {
+            cv::Scalar(0, 165, 255),    // A 橙（与主预测框同色系）
+            cv::Scalar(255, 0, 255),    // B 品红
+            cv::Scalar(255, 255, 0),    // C 青
+            cv::Scalar(150, 255, 0),    // D 黄绿
+            cv::Scalar(200, 200, 200),  // 其余槽位灰
+            cv::Scalar(200, 200, 200),
+            cv::Scalar(200, 200, 200),
+            cv::Scalar(200, 200, 200),
+        };
+        for (const auto& pp : tracking.plate_predictions) {
+          if (!pp.has || pp.slot < 0) continue;
+          std::vector<cv::Point> pts;
+          pts.reserve(pp.corners.size());
+          for (const auto& corner : pp.corners) {
+            pts.emplace_back(cvRound(corner.x), cvRound(corner.y));
+          }
+          const cv::Scalar color = kPlateColors[pp.slot % 8];
+          cv::polylines(input->image, pts, true, color, 1);
+          const char* vis = "?";
+          switch (pp.visibility) {
+            case training::plate_geom::Visibility::VISIBLE: vis = "vis"; break;
+            case training::plate_geom::Visibility::BACKFACE: vis = "back"; break;
+            case training::plate_geom::Visibility::OCCLUDED: vis = "occ"; break;
+            default: break;
+          }
+          const char label =
+              pp.slot < 4 ? static_cast<char>('A' + pp.slot)
+                          : static_cast<char>('0' + pp.slot);
+          cv::putText(input->image, cv::format("%c %s", label, vis),
+                      pts[0] + cv::Point(10, -6), cv::FONT_HERSHEY_SIMPLEX,
+                      0.45, color, 1, cv::LINE_AA);
+        }
+      }
+
       // 任务要求：预测误差显示在画面左下角。
       if (tracking.has_prediction_error) {
         cv::putText(input->image,

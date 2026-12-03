@@ -385,18 +385,23 @@ std::optional<Target> vehicle_target(const rotation::Model& rm,
   return target;
 }
 
-// 整车模式的预测框：预测 horizon 后最正对枪口的板，把该板 4 个三维角点
-// 经 世界→相机→内参 完整透视投影到画面。角点来自整车模型安装几何
-// （plate_geom::Model 按物理板身份多帧估计；未收敛时用默认矩形先验），
-// 与 hit_solver::plate_pose 同一套角点/同一预测姿态——预测四边形随板
-// 姿态正确变形（侧对时透视缩短、宽高比/梯形随朝向变化），不是当前检测
-// 框的平移复制，检测观测只校正模型参数。相机位姿用当前帧 imu_q 近似
-// （显示口径，不影响三维瞄准）。
+// 整车模式的三板并行预测：每次整车状态更新后同时预测全部板（不再只
+// 预测锁定板）。每板在预测时刻：整车安装几何外推 → 可见性（正反面/车
+// 体遮挡，三维几何判定）→ 4 个三维角点经 世界→相机→内参 完整透视投影。
+// 角点来自整车模型安装几何（plate_geom::Model 按物理板身份多帧估计；
+// 未收敛时用默认矩形先验），与 hit_solver::plate_pose 同一套角点/同一
+// 预测姿态——预测四边形随板姿态正确变形（侧对时透视缩短至接近一条线、
+// 宽高比/梯形随朝向变化，不设人为最小宽度），不是当前检测框的平移复制，
+// 检测观测只校正模型参数。相机位姿用当前帧 imu_q 近似（显示口径，不
+// 影响三维瞄准）。主预测框（predicted_corners/center，画面橙色）取预测
+// 时刻最正对枪口且可见的板；其余板存 plate_predictions（身份/轮廓/
+// 可见性），由 main 按物理板身份统一显示。
 void draw_vehicle_prediction(TrackingState& state, const Target& vt,
                              const Eigen::Quaterniond& q,
                              const CameraCalibration& calibration) {
   state.has_prediction = false;
   state.has_predicted_center = false;
+  state.plate_predictions.fill(TrackingState::PlatePrediction{});
   double horizon = state.prediction_horizon;
   if (!std::isfinite(horizon) || horizon <= 0.0) horizon = 0.25;
 
@@ -405,7 +410,7 @@ void draw_vehicle_prediction(TrackingState& state, const Target& vt,
       vt.yaw + vt.omega * horizon + 0.5 * vt.rm_alpha * horizon * horizon;
   const Eigen::Vector3d center_pred = vt.center + vt.center_velocity * horizon;
   const double phi_shoot = std::atan2(-center_pred.y(), -center_pred.x());
-  const int slot = static_cast<int>(std::lround(
+  const int most_facing = static_cast<int>(std::lround(
       wrap_pi(phi_shoot - theta_pred) * vt.plate_count / (2.0 * kPi)));
 
   // 与命中检查同一套几何：整车模型安装角点（或默认矩形先验）。
@@ -420,35 +425,63 @@ void draw_vehicle_prediction(TrackingState& state, const Target& vt,
   for (int i = 0; i < 8; ++i) g_in.plate_z_offset[i] =
       (i < 4) ? vt.plate_z_offset[i] : 0.0;
   g_in.geom = vt.plate_geom;
-  const hit_solver::PlatePose g = hit_solver::plate_pose(g_in, horizon, slot);
 
-  // 4 角点完整透视投影（角点序与检测一致：左上/右上/右下/左下）。
-  std::array<cv::Point2f, 4> pixels{};
-  bool all_ok = true;
-  for (std::size_t i = 0; i < 4; ++i) {
-    const Eigen::Vector3d cam = world_to_camera(g.corners[i], q, calibration);
-    if (!(cam.z() > 0.05)) {
-      all_ok = false;
-      break;
+  // 观察者 = 世界系原点（云台原点；本讲义世界系即以云台原点为原点），
+  // 可见性参考点 = 车心（lead 时刻，与角点同一外推口径）。
+  const Eigen::Vector3d observer = Eigen::Vector3d::Zero();
+
+  // 三板并行预测：每块物理板独立投影（身份 = 槽位，跨帧一致）。
+  int best_slot = -1;
+  double best_dev = 1e9;
+  for (int slot = 0; slot < vt.plate_count && slot < 8; ++slot) {
+    const hit_solver::PlatePose g = hit_solver::plate_pose(g_in, horizon, slot);
+    auto& pp = state.plate_predictions[slot];
+    pp.slot = slot;
+    pp.visibility = plate_geom::visibility_of(g.corners, observer, center_pred);
+    // 4 角点完整透视投影（角点序与检测一致：左上/右上/右下/左下）。
+    std::array<cv::Point2f, 4> pixels{};
+    bool all_ok = true;
+    for (std::size_t i = 0; i < 4; ++i) {
+      const Eigen::Vector3d cam = world_to_camera(g.corners[i], q, calibration);
+      if (!(cam.z() > 0.05)) {
+        all_ok = false;
+        break;
+      }
+      pixels[i] = project_camera_point(cam, calibration);
+      if (!std::isfinite(pixels[i].x) || !std::isfinite(pixels[i].y)) {
+        all_ok = false;
+        break;
+      }
     }
-    pixels[i] = project_camera_point(cam, calibration);
-    if (!std::isfinite(pixels[i].x) || !std::isfinite(pixels[i].y)) {
-      all_ok = false;
-      break;
+    if (all_ok) {
+      pp.corners = pixels;
+      pp.has = true;
+      const Eigen::Vector3d center_cam =
+          world_to_camera(g.position, q, calibration);
+      if (center_cam.z() > 0.05) {
+        const cv::Point2f cp = project_camera_point(center_cam, calibration);
+        if (std::isfinite(cp.x) && std::isfinite(cp.y)) {
+          pp.center = cp;
+          pp.has_center = true;
+        }
+      }
+    }
+    // 主预测框候选：可见且成功投影的板中取最正对枪口者。
+    if (pp.has && pp.visibility == plate_geom::Visibility::VISIBLE) {
+      const double dev = std::abs(wrap_pi(slot - most_facing));
+      if (dev < best_dev) {
+        best_dev = dev;
+        best_slot = slot;
+      }
     }
   }
-  if (!all_ok) return;
-  state.predicted_corners = pixels;
-  state.has_prediction = true;
 
-  // 预测中心（板中心投影，画面标注用）。
-  const Eigen::Vector3d center_cam = world_to_camera(g.position, q, calibration);
-  if (center_cam.z() > 0.05) {
-    const cv::Point2f cp = project_camera_point(center_cam, calibration);
-    if (std::isfinite(cp.x) && std::isfinite(cp.y)) {
-      state.predicted_center = cp;
-      state.has_predicted_center = true;
-    }
+  if (best_slot < 0) return;
+  state.predicted_corners = state.plate_predictions[best_slot].corners;
+  state.has_prediction = true;
+  if (state.plate_predictions[best_slot].has_center) {
+    state.predicted_center = state.plate_predictions[best_slot].center;
+    state.has_predicted_center = true;
   }
 }
 
@@ -524,6 +557,7 @@ void mark_missed(TrackingState& state, TimePoint timestamp) {
   state.has_prediction_error = false;
   state.has_reprojection_error = false;
   state.has_pose = false;
+  state.plate_predictions.fill(TrackingState::PlatePrediction{});
   state.pending_predictions.clear();
   if (state.has_last_seen &&
       seconds_between(timestamp, state.last_seen) > kLostTimeout) {
@@ -682,7 +716,11 @@ std::optional<Target> lesson04_tracking(
   if (observations.empty()) {
     mark_missed(state, timestamp);
     if (rm_mode) {
-      if (auto vt = rm_target(false)) return vt;  // 无观测帧：RM 外推 hold
+      if (auto vt = rm_target(false)) {
+        // 无观测帧：整车状态外推 hold，三板并行预测照常更新。
+        draw_vehicle_prediction(state, *vt, q, calibration);
+        return vt;  // 无观测帧：RM 外推 hold
+      }
     }
     return hold_target(state, timestamp);
   }
@@ -698,7 +736,10 @@ std::optional<Target> lesson04_tracking(
   if (!selected) {
     mark_missed(state, timestamp);
     if (rm_mode) {
-      if (auto vt = rm_target(true)) return vt;  // 有新观测但 CA 门控拒绝
+      if (auto vt = rm_target(true)) {
+        draw_vehicle_prediction(state, *vt, q, calibration);
+        return vt;  // 有新观测但 CA 门控拒绝
+      }
     }
     return hold_target(state, timestamp);
   }
@@ -801,6 +842,7 @@ std::optional<Target> lesson04_tracking(
   // 5. n ms 预测：p_pred = p_now + v * n，必须在世界系做。
   // n 默认 250 ms，由 TrackingState::prediction_horizon 提供，可运行时修改。
   state.has_prediction = false;
+  state.plate_predictions.fill(TrackingState::PlatePrediction{});
   double horizon = state.prediction_horizon;
   if (!std::isfinite(horizon) || horizon <= 0.0) horizon = 0.25;
   const Eigen::Vector3d predicted_position =
