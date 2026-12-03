@@ -119,6 +119,7 @@ struct Output {
                                // 发弹延迟）
   double t_hit = 0.0;          // 弹丸命中时刻（= t_fire + t_flight）
   double locked_area = 0.0;    // 锁定板投影面积（诊断，m²）
+  double area_rho = 1.0;       // ρ = 锁定板/最大候选面积（诊断）
   int switch_count = 0;        // 面积切换次数（诊断）
   hit_solver::Result solve;    // 弹道解（aim_point/pitch/t_flight/feasible/aim_sigma）
   // 视线角速度（rad/s，命中时刻瞄准线的解析角速度，诊断量级）与云台
@@ -231,8 +232,8 @@ class Controller {
       if (target_slot != last_chosen_slot_ && last_chosen_slot_ >= 0) {
         std::cout << "[switch] area " << last_chosen_slot_ << "->"
                   << target_slot << " A=" << last_chosen_area_ << "->"
-                  << locked_area << " count=" << selector_.switch_count()
-                  << "\n";
+                  << locked_area << " rho=" << selector_.rho()
+                  << " count=" << selector_.switch_count() << "\n";
       }
       last_chosen_slot_ = target_slot;
       last_chosen_area_ = locked_area;
@@ -278,6 +279,7 @@ class Controller {
     out.engaged = true;
     out.slot = target_slot;
     out.locked_area = locked_area;
+    out.area_rho = selector_.rho();
     out.switch_count = selector_.switch_count();
     out.fire_offset = launch_delay - kFireLaunchDelay;  // 到达约束顺延量
     out.t_fire = in.latency + launch_delay;  // 实际发射时刻

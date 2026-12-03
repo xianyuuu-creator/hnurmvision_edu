@@ -39,6 +39,17 @@ constexpr double kAreaSwitchMargin = 0.15;  // 相对面积优势：候选面积
                                             // 15% 才算"明显更优"（≈ 旧 0.10 rad
                                             // 入射角滞回口径）
 constexpr int kAreaConfirmFrames = 3;       // 候选连续更优帧数（防单帧噪声横跳）
+// 强制换板阈值：ρ = 锁定板投影面积 / 最大候选板投影面积 < kAreaForceRatio
+// 时直接启动换板（不等普通面积优势确认）。候选集 {0.8, 0.7, 0.6} 由
+// ρ(t) 离线扫描给出（统一矩形板 ω=2：ρ 在锁定板入射角 ~47° 跌破 1、
+// 50°=0.815、55°=0.660、60°=0）；0.7 ≈ 入射角 53°，位于"锁定板已明显
+// 落后但仍在可攻击窗口"的中段。现有仿真日志无逐帧面积，无法做每阈值
+// DPS 对比——0.7 为中间候选默认值，**非实测最优**；待带逐帧 ρ 日志的
+// 多轮仿真（每阈值 ≥2 轮）标定。
+constexpr double kAreaForceRatio = 0.7;
+constexpr int kAreaSwitchDwellFrames = 6;   // 换板短防抖（≈0.2 s @30 Hz）：强制与普通
+                                            // 两条切换路径共用（换板期间身份锁定，
+                                            // 防阈值附近反复切换；安全路径不受限）
 
 // 4 角点在"从观察者（枪口）看过去"的视平面上的真实投影面积：把角点
 // 投影到 ⊥(板心−观察者) 的平面（正交投影，平面内平移不改变面积），
@@ -95,13 +106,19 @@ class AreaSelector {
 
   // 统一预测时刻（lead）的选板：逐板取 plate_pose 真实四角点 → 可命中
   // 性（eval_plate 全几何检查：射线-板面交点 + 真实四边形 + 可见性，
-  // 入射角门 ≤60°）→ 投影面积；面积最大的可攻击板为候选。锁定板可
-  // 攻击时保持（滞回），候选需面积高出 kAreaSwitchMargin 连续
-  // kAreaConfirmFrames 帧才切换；锁定板不可攻击时立即切到候选。
+  // 入射角门 ≤60°）→ 投影面积；面积最大的可攻击板为候选。切换规则：
+  //   1) 锁定板不可攻击：立即切到候选（安全路径）；
+  //   2) 强制换板：ρ = 锁定板面积 / 最大候选面积 < kAreaForceRatio 时
+  //      直接启动换板（不等普通面积优势确认），受短防抖
+  //      kAreaSwitchDwellFrames 约束（换板期间身份锁定，防阈值附近
+  //      反复切换）；
+  //   3) 普通路径：候选面积高出锁定板 kAreaSwitchMargin 连续
+  //      kAreaConfirmFrames 帧才切换。
   // 返回本帧目标槽位；out_locked_area 输出锁定板面积。
   int update(const hit_solver::Input& hs, double lead,
              const Eigen::Vector3d& muzzle, double* out_locked_area) {
     if (out_locked_area) *out_locked_area = 0.0;
+    ++frames_since_switch_;
     const int np = std::min(hs.plate_count, 8);
     int best_slot = -1;
     double best_area = 0.0;
@@ -128,32 +145,55 @@ class AreaSelector {
       if (out_locked_area) *out_locked_area = locked_area_;
       return slot_;
     }
-    // 锁定板可攻击性（与候选同一口径）。
+    // 锁定板可攻击性与本帧面积（与候选同一口径、同一预测时刻）。
     double locked_impact = 0.0;
     bool locked_inter = false;
     hit_solver::eval_plate(hs, lead, slot_, muzzle, &locked_impact,
                            &locked_inter);
     const bool locked_attackable =
         locked_inter && locked_impact <= hit_solver::kMaxImpactAngle;
+    double locked_area_now = 0.0;
+    if (slot_ >= 0) {
+      const hit_solver::PlatePose pose =
+          hit_solver::plate_pose(hs, lead, slot_);
+      locked_area_now = projected_area(pose.corners, muzzle);
+    }
+    locked_area_ = locked_area_now;  // 滞回基准每帧刷新（θ 渐进，基准新鲜）
+    rho_ = (best_slot == slot_)
+               ? 1.0
+               : (locked_area_now / std::max(best_area, 1e-12));
     if (best_slot == slot_) {
       candidate_ = -1;
       confirm_ = 0;
-      locked_area_ = best_area;
       if (out_locked_area) *out_locked_area = locked_area_;
       return slot_;
     }
     if (!locked_attackable) {
-      // 锁定板确实不可攻击：立即切换（旧 PlateLock 语义）。
+      // 锁定板确实不可攻击：立即切换（旧 PlateLock 语义，安全路径）。
       slot_ = best_slot;
-      locked_area_ = best_area;
       ++switch_count_;
       candidate_ = -1;
       confirm_ = 0;
+      frames_since_switch_ = 0;
       if (out_locked_area) *out_locked_area = locked_area_;
       return slot_;
     }
-    // 滞回：候选面积需明显更大（相对优势）且连续确认，防面积微小波动
-    // 反复换板。
+    // ---- 强制换板：ρ = 锁定板面积 / 最大候选面积 < kAreaForceRatio
+    //      时直接启动换板（不等普通面积优势确认）。强制与普通两条路径
+    //      都受短防抖 kAreaSwitchDwellFrames 约束（换板期间身份锁定，
+    //      防阈值附近反复切换）；锁定板不可攻击的安全路径不受限。----
+    if (rho_ < kAreaForceRatio &&
+        frames_since_switch_ >= kAreaSwitchDwellFrames) {
+      slot_ = best_slot;
+      ++switch_count_;
+      candidate_ = -1;
+      confirm_ = 0;
+      frames_since_switch_ = 0;
+      if (out_locked_area) *out_locked_area = locked_area_;
+      return slot_;
+    }
+    // 普通路径（滞回）：候选面积需明显更大（相对优势）且连续确认，防
+    // 面积微小波动反复换板。
     if (best_area > locked_area_ * (1.0 + kAreaSwitchMargin)) {
       if (candidate_ == best_slot) {
         ++confirm_;
@@ -165,21 +205,21 @@ class AreaSelector {
       candidate_ = -1;
       confirm_ = 0;
     }
-    if (candidate_ == best_slot && confirm_ >= kAreaConfirmFrames) {
+    if (candidate_ == best_slot && confirm_ >= kAreaConfirmFrames &&
+        frames_since_switch_ >= kAreaSwitchDwellFrames) {
       slot_ = best_slot;
-      locked_area_ = best_area;
       ++switch_count_;
       candidate_ = -1;
       confirm_ = 0;
-    } else {
-      // 保持锁定板；锁定板本帧面积作为下一帧滞回基准。
-      const hit_solver::PlatePose pose =
-          hit_solver::plate_pose(hs, lead, slot_);
-      locked_area_ = projected_area(pose.corners, muzzle);
+      frames_since_switch_ = 0;
     }
     if (out_locked_area) *out_locked_area = locked_area_;
     return slot_;
   }
+
+  // 本帧 ρ = 锁定板投影面积 / 最大候选板投影面积（诊断；锁定板为最大
+  // 候选时 = 1.0）。
+  double rho() const { return rho_; }
 
  private:
   int slot_ = -1;
@@ -187,6 +227,8 @@ class AreaSelector {
   int confirm_ = 0;
   int switch_count_ = 0;
   double locked_area_ = 0.0;
+  double rho_ = 1.0;
+  int frames_since_switch_ = 1000;  // 上次切换以来的帧数（防抖计时）
 };
 
 }  // namespace plate_value
