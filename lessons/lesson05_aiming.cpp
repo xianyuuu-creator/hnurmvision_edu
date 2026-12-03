@@ -162,7 +162,6 @@ enum class FireOffReason {
   AIM_SIGMA = 5,     // 命中点不确定度超限
   GIMBAL = 6,        // 云台未对准真实瞄准点
   UNSTABLE = 7,      // 连续有效帧不足/帧间隔中断
-  SWITCHING = 8,     // 预测换板转动期（计划内停火；由弹道/对准门自然挡住）
 };
 
 const char* fire_reason_name(FireOffReason r) {
@@ -175,15 +174,13 @@ const char* fire_reason_name(FireOffReason r) {
     case FireOffReason::AIM_SIGMA: return "AIM_SIGMA";
     case FireOffReason::GIMBAL: return "GIMBAL";
     case FireOffReason::UNSTABLE: return "UNSTABLE";
-    case FireOffReason::SWITCHING: return "SWITCHING";
+
   }
   return "?";
 }
 
 const char* rf_phase_name(rotating_fire::FirePhase p) {
   switch (p) {
-    case rotating_fire::FirePhase::SWITCHING: return "SWITCHING";
-    case rotating_fire::FirePhase::WAITING: return "WAITING";
     case rotating_fire::FirePhase::AIMING: return "AIMING";
     case rotating_fire::FirePhase::READY: return "READY";
     case rotating_fire::FirePhase::FIRING: return "FIRING";
@@ -227,23 +224,31 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   static double last_yaw = 0.0;
   static double last_pitch = 0.0;
   // 软失败：当帧不给指令但不打断 stable_frames——门控失败多为单帧尖峰，
-  // 下一帧即恢复；重置计数会让每个尖峰再禁射 3 帧。
-  const auto fail = []() {
+  // 下一帧即恢复；重置计数会让每个尖峰再禁射 3 帧。fail(why) 带原因
+  // 标签：原因变化时打一行 [fail]，定位 control=false 的来源（选板无关
+  // 的输入门控/俯仰限幅/跟踪尖峰等）。
+  const auto fail = [](const char* why) {
+    static const char* last_why = nullptr;
+    if (last_why != why) {
+      std::cout << "[fail] " << why << "\n";
+      last_why = why;
+    }
     has_last_command = false;
     log_fire_reason(FireOffReason::INPUT_GATE);
     return Command{};
   };
 
   // 1. 输入门控：弹速、位置、速度都必须是有限值。
-  if (!std::isfinite(bullet_speed) || bullet_speed <= 0.0) return fail();
+  if (!std::isfinite(bullet_speed) || bullet_speed <= 0.0)
+    return fail("bullet_speed invalid");
   if (!target.position.allFinite() || !target.velocity.allFinite() ||
       !target.acceleration.allFinite()) {
-    return fail();
+    return fail("target state non-finite");
   }
 
   const TimePoint now = Clock::now();
   const double age = std::chrono::duration<double>(now - timestamp).count();
-  if (!(age >= 0.0) || age > 0.5) return fail();
+  if (!(age >= 0.0) || age > 0.5) return fail("image age out of range");
 
   const double dt_frame =
       last_call.time_since_epoch().count() != 0
@@ -264,7 +269,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
 
   // 2. 距离门控（枪口到目标的水平距离粗筛）。
   const double d0 = std::hypot(p_muzzle.x(), p_muzzle.y());
-  if (d0 < kMinRange || d0 > kMaxRange) return fail();
+  if (d0 < kMinRange || d0 > kMaxRange) return fail("initial range gate");
 
   // 3. 目标在“图像年龄 + 管道延迟 + 弹丸飞行时间”内继续运动。
   //    线性模式（静止/平移）：p + v·T + ½a·T²，3 次定点迭代
@@ -293,7 +298,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
       const double pp =
           std::atan2(zz + 0.5 * kGravity * t_flight * t_flight, dd);
       const double cos_phi = std::cos(pp);
-      if (!(std::abs(cos_phi) > 1e-6)) return fail();
+      if (!(std::abs(cos_phi) > 1e-6)) return fail("ballistic cos_phi");
       t_flight = dd / (bullet_speed * cos_phi);
     }
     // 用最终的 t_flight 把线性命中点对齐一次。
@@ -332,9 +337,9 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   //     爬升/衰减作为证据度量，输出为单模型真实板命中点（λ≥0.7 切入
   //     RM、<0.3 切回 CA，迟滞防抖），切换由限速器在控制层平滑。
   static takeover::Blender blender;
-  // TURNING（预测换板转动期）期间 CA/RM 命中点偏离是"计划内提前转向"，
-  // 不作接管证据（模型健康仍由残差/圆心/ω 稳定门把关），防 Blender 把
-  // 换板转向误判为 RM 失稳。
+  // 换板转向期（云台未对准新命中点）CA/RM 命中点偏离是"选板切换后的
+  // 云台转场"，不作接管证据（模型健康仍由残差/圆心/ω 稳定门把关），
+  // 防 Blender 把换板转向误判为 RM 失稳。
   static bool prev_switch_turning = false;
   const double ca_rm_dist_raw =
       vehicle_mode && solved.ok ? (aim_rm - aim_ca).norm() : 0.0;
@@ -387,50 +392,14 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
       solved = rf_out.solve;
       aim_rm = solved.aim_point;
     }
-    switch_turning = rf_out.phase == rotating_fire::FirePhase::SWITCHING;
+    switch_turning = rf_out.phase == rotating_fire::FirePhase::AIMING &&
+                      rf_out.stop_reason == rotating_fire::StopReason::GIMBAL;
   }
   prev_switch_turning = switch_turning;
 
   // 换板时间线日志（诊断：计划启动时刻、实际切换时刻、板身份一致性）。
   static rotating_fire::FirePhase prev_rf_phase = rotating_fire::FirePhase::AIMING;
-  static double last_shot_img_s = -1.0;
-  static double switch_start_img_s = -1.0;
-  static bool prev_rf_switching = false;
   if (rm_engaged) {
-    const double t_img_s =
-        std::chrono::duration<double>(timestamp.time_since_epoch()).count();
-    if (rf_out.shoot) last_shot_img_s = t_img_s;
-    if (rf_out.phase == rotating_fire::FirePhase::SWITCHING &&
-        !prev_rf_switching) {
-      switch_start_img_s = t_img_s;
-      // 换板事件诊断：开始时刻（图像时戳）+ 计划目标/τ*/价值优势 +
-      // 历史切换次数 + 当前板最后一发间隔。
-      std::cout << "[switch] start t=" << t_img_s
-                << " slot=" << rf_out.slot
-                << " planned=" << rf_out.plan_next_slot
-                << " tau*=" << rf_out.plan_start_delay
-                << " margin=" << rf_out.plan_margin
-                << " count=" << rf_out.switch_count
-                << " A_last_shot="
-                << (last_shot_img_s >= 0.0 ? t_img_s - last_shot_img_s : -1.0)
-                << "s_ago\n";
-    }
-    if (!(rf_out.phase == rotating_fire::FirePhase::SWITCHING) &&
-        prev_rf_switching) {
-      // 换板完成事件诊断：转动时长（开始→结束）。
-      std::cout << "[switch] done dur="
-                << (switch_start_img_s >= 0.0 ? t_img_s - switch_start_img_s
-                                              : -1.0)
-                << "s slot=" << rf_out.slot << "\n";
-    }
-    if (rf_out.shoot && prev_rf_switching) {
-      std::cout << "[switch] B first shot slot=" << rf_out.slot << " gap="
-                << (switch_start_img_s >= 0.0 ? t_img_s - switch_start_img_s
-                                              : -1.0)
-                << "s\n";
-    }
-    prev_rf_switching =
-        rf_out.phase == rotating_fire::FirePhase::SWITCHING;
     if (rf_out.phase != prev_rf_phase) {
       std::cout << "[switch] " << rf_phase_name(prev_rf_phase) << " -> "
                 << rf_phase_name(rf_out.phase) << "\n";
@@ -456,9 +425,10 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   const double v2 = bullet_speed * bullet_speed;
   const double discriminant =
       v2 * v2 - kGravity * (kGravity * d * d + 2.0 * z * v2);
-  if (!(discriminant >= 0.0)) return fail();
-  if (!std::isfinite(t_flight) || !(t_flight > 0.0)) return fail();
-  if (d < kMinRange || d > kMaxRange) return fail();
+  if (!(discriminant >= 0.0)) return fail("reachability discriminant");
+  if (!std::isfinite(t_flight) || !(t_flight > 0.0))
+    return fail("t_flight invalid");
+  if (d < kMinRange || d > kMaxRange) return fail("range gate");
 
   // 5. 输出角与限幅。
   Command command;
@@ -480,13 +450,13 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   command.yaw = desired_yaw;
   command.pitch = desired_pitch;
   if (!std::isfinite(command.yaw) || !std::isfinite(command.pitch)) {
-    return fail();
+    return fail("command non-finite");
   }
-  if (std::abs(command.pitch) > kMaxPitch) return fail();
+  if (std::abs(command.pitch) > kMaxPitch) return fail("pitch limit");
 
   // 6. 速度/加速度尖峰门控：挡住跟踪器坏状态。
-  if (v_target.norm() > kMaxTrackSpeed) return fail();
-  if (a_target.norm() > kMaxTrackAccel) return fail();
+  if (v_target.norm() > kMaxTrackSpeed) return fail("track speed spike");
+  if (a_target.norm() > kMaxTrackAccel) return fail("track accel spike");
 
   // 7. 静止目标命令死区：抑制 PnP 毫米级噪声造成的 0.0x 度抖动。
   const bool nearly_static =
@@ -538,9 +508,6 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   if (rm_engaged) {
     shoot = rf_out.shoot;
     switch (rf_out.phase) {
-      case rotating_fire::FirePhase::SWITCHING:
-        fire_reason = FireOffReason::SWITCHING;
-        break;
       case rotating_fire::FirePhase::FIRING:
       case rotating_fire::FirePhase::TRACKING:
         fire_reason = FireOffReason::FIRING;
@@ -610,8 +577,11 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     fr.gim_yaw = gimbal_yaw_rad;
     fr.gim_pitch = gimbal_pitch_rad;
     fr.turning =
-        rf_out.phase == rotating_fire::FirePhase::SWITCHING ? 1.0 : 0.0;
-    fr.t_turn = rf_out.fire_offset;  // 换板期 = 剩余转动时间
+        (rf_out.phase == rotating_fire::FirePhase::AIMING &&
+         rf_out.stop_reason == rotating_fire::StopReason::GIMBAL)
+            ? 1.0
+            : 0.0;
+    fr.t_turn = rf_out.fire_offset;  // 到达约束顺延量
     fr.fire_reason = static_cast<double>(g_fire_reason);
     twitch_log().push(fr);
   }
@@ -639,6 +609,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
               << " lambda=" << lambda << " rm=" << (target.rm_valid ? 1 : 0)
               << " rf=" << static_cast<int>(rf_out.phase)
               << " slot=" << rf_out.slot
+              << " area=" << rf_out.locked_area
               << " off=" << rf_out.fire_offset
               << " los=(" << rf_out.los_yaw_rate * 180.0 / kPi << ","
               << rf_out.los_pitch_rate * 180.0 / kPi << ")d/s"

@@ -4,14 +4,17 @@
 //
 // 职责：
 //   1. 统一旋转目标的时间口径：实际发射时刻 t_fire = latency + fire_offset
-//      （fire_offset 换板期 = 剩余转动时间），弹丸命中时刻 t_hit =
-//      t_fire + t_flight（solve_slot 的 lead_time），相位预测到 t_hit。
-//   2. 选板、目标预测、弹道解算、云台控制与开火输出始终使用同一物理板
-//      身份（本模块持有的 slot，经 solve_slot(slot, fire_offset) 一条链
-//      给出瞄准点/俯仰/飞行时间/可行性/不确定度）。
-//   3. 独立开火状态机：SWITCHING（换板）/ AIMING（瞄准）/ READY（待发）/
-//      FIRING（持续射击）/ TRACKING（追踪，射击冷却周期内）。进入/保持
-//      双阈值滞回，短暂预测波动不引起状态反复跳变。
+//      （fire_offset = 到达约束顺延量），弹丸命中时刻 t_hit = t_fire +
+//      t_flight（solve_slot 的 lead_time），相位预测到 t_hit。
+//   2. 选板 = plate_value::AreaSelector：统一预测时刻（命中时刻）比较
+//      全部可见且可命中板的真实投影面积（整车安装几何四角点 + Shoelace），
+//      选面积最大者，带切换滞回。选板、目标预测、弹道解算、云台控制与
+//      开火输出始终使用同一物理板身份（slot，经 solve_slot(slot, delay)
+//      一条链给出瞄准点/俯仰/飞行时间/可行性/不确定度）。
+//   3. 独立开火状态机：AIMING（瞄准）/ READY（待发）/ FIRING（持续射击）/
+//      TRACKING（追踪，射击冷却周期内）。进入/保持双阈值滞回，短暂预测
+//      波动不引起状态反复跳变。换板即换目标板：云台沿 2.5 rad/s 限速
+//      转向新命中点期间由对准门/残余角速度门自然停火，无计划内停火状态。
 //   4. 按真实射击冷却周期（kFireInterval=10 Hz）持续发射；仅在弹道不可行、
 //      目标身份失效、云台未到位（含残余角速度）或预测确实不可信时停火。
 //   5. 旋转专属命中条件：相位预测误差（σ_θ/σ_ω → aim_sigma）、预测时间
@@ -24,9 +27,9 @@
 //      约束调度——云台按当前延迟到不了瞄准点就顺延发射时刻并重解弹道
 //      （板位置随预测时刻重新计算），消除追尾式滞后。视线角速度保留
 //      为诊断量级，用真实板面运动（安装几何链解析导数）而非整圆近似。
-//   7. 弹道数学复用 hit_solver（solve 一次性初始锁定 + solve_slot 固定槽
-//      位解），换板算法复用 plate_value::SwitchController（滚动时域决策 +
-//      价值滞回 + 切换锁定），不复制分叉。
+//   7. 弹道数学复用 hit_solver（solve_slot 固定槽位解 + eval_plate 全
+//      几何检查）；选板复用 plate_value::AreaSelector（面积比较 + 滞回），
+//      不复制分叉。
 //
 #include "hit_solver.hpp"
 #include "plate_value.hpp"
@@ -67,9 +70,6 @@ constexpr double kMaxArrivalDelayS = 0.30;       // s，到达约束单次顺延
 constexpr double kFireLaunchDelay = 0.0;         // s
 
 enum class FirePhase {
-  SWITCHING,  // 换板：云台转向下一块板（计划内停火）
-  WAITING,    // 等待：滚动决策选择暂时停火（云台继续追踪 A；停火不占
-              // 射击周期，等待结束后立刻恢复 10 Hz 发射节奏）
   AIMING,     // 瞄准：云台未对准真实瞄准点（或帧中断）
   READY,      // 待发：已对准但弹道/预测/残余角速度瞬时未过
   FIRING,     // 持续射击：全部条件满足，本帧发出开火
@@ -93,7 +93,7 @@ struct Input {
   double alpha = 0.0;       // rad/s²
   double radius = 0.21;     // m
   int plate_count = 4;
-  // 每块物理板的高度偏移（m，与 hit_solver/plate_value 同口径）。
+  // 每块物理板的高度偏移（m，与 hit_solver 同口径）。
   double plate_z_offset[8] = {};
   // 每块物理板的安装几何（车体坐标系角点；has=false 用默认矩形先验）。
   PlateGeometrySet geom;
@@ -114,14 +114,12 @@ struct Output {
   FirePhase phase = FirePhase::AIMING;
   StopReason stop_reason = StopReason::NONE;
   int slot = -1;               // 物理板身份（全链路唯一）
-  double fire_offset = 0.0;    // 相对当前帧的发射延迟（换板期=剩余转动时间）
+  double fire_offset = 0.0;    // 到达约束顺延量（s，含发弹延迟之前的部分）
   double t_fire = 0.0;         // 实际发射时刻（图像时刻口径：latency+fire_offset+
                                // 发弹延迟）
   double t_hit = 0.0;          // 弹丸命中时刻（= t_fire + t_flight）
-  double plan_start_delay = 0.0;  // 最近一次计划的启动延迟 τ*（诊断）
-  double plan_margin = 0.0;       // 最优候选相对留守的价值优势（诊断）
-  int plan_next_slot = -1;        // 最近一次计划的目标板槽位（诊断）
-  int switch_count = 0;           // 切换启动次数（诊断）
+  double locked_area = 0.0;    // 锁定板投影面积（诊断，m²）
+  int switch_count = 0;        // 面积切换次数（诊断）
   hit_solver::Result solve;    // 弹道解（aim_point/pitch/t_flight/feasible/aim_sigma）
   // 视线角速度（rad/s，命中时刻瞄准线的解析角速度，诊断量级）与云台
   // 命令角（世界口径：cmd = 命中时刻瞄准角，无固定前馈；发射调度延迟
@@ -137,8 +135,7 @@ struct Output {
 class Controller {
  public:
   void reset() {
-    switch_ctrl_.reset();
-    acquire_lock_.reset();
+    selector_.reset();
     phase_ = FirePhase::AIMING;
     was_firing_ = false;
     stable_ = 0;
@@ -149,9 +146,11 @@ class Controller {
     raw_rate_ = 0.0;
     settled_ = 0;
     has_prev_gimbal_ = false;
+    last_chosen_slot_ = -1;
+    last_chosen_area_ = 0.0;
   }
   // 是否已持有物理板身份（供调用方决定是否允许选板解介入）。
-  bool locked() const { return switch_ctrl_.locked(); }
+  bool locked() const { return selector_.locked(); }
 
   Output update(const Input& in) {
     Output out;
@@ -180,70 +179,75 @@ class Controller {
 
     // ---- 1) 预测可信门：旋转模型失效 → 不接管（调用方回退 CA）----
     if (!in.rm_predict_ok) {
-      switch_ctrl_.reset();
+      selector_.reset();
       phase_ = FirePhase::AIMING;
       was_firing_ = false;
       out.stop_reason = StopReason::PREDICTION;
       return out;
     }
 
-    // ---- 2) 换板控制器（plate_value::SwitchController，核心决策条件
-    //      不变）：初始锁定用一次性选板解，此后槽位由本模块持有。----
-    plate_value::Input pv;
-    pv.center = in.center;
-    pv.muzzle = in.muzzle;
-    pv.theta_now = in.theta_now;
-    pv.omega = in.omega;
-    pv.alpha = in.alpha;
-    pv.radius = in.radius;
-    pv.plate_count = in.plate_count;
-    pv.sigma_center = in.sigma_center;
-    pv.sigma_radius = in.sigma_radius;
-    pv.sigma_theta = in.sigma_theta;
-    pv.sigma_omega = in.sigma_omega;
-    pv.bullet_speed = in.bullet_speed;
-    pv.latency = in.latency;
-    pv.fire_launch_delay = kFireLaunchDelay;
-    pv.gimbal_bearing_rad = in.gimbal_bearing_rad;
-    pv.gimbal_pitch_rad = in.gimbal_pitch_rad;
-    for (int s = 0; s < 8; ++s) pv.plate_z_offset[s] = in.plate_z_offset[s];
-    pv.geom = in.geom;
-    const hit_solver::Input hs = plate_value::to_hs(pv);
-    if (!switch_ctrl_.locked()) {
-      const hit_solver::Result acquire = hit_solver::solve(hs, &acquire_lock_);
-      if (acquire.ok) {
-        switch_ctrl_.set_locked(acquire_lock_.slot);
-      } else {
+    // ---- 2) 面积选板（plate_value::AreaSelector）：统一预测时刻比较
+    //      全部可见且可命中板的真实投影面积。----
+    hit_solver::Input hs;
+    hs.muzzle = in.muzzle;
+    hs.center = in.center;
+    hs.radius = in.radius;
+    hs.theta_now = in.theta_now;
+    hs.omega = in.omega;
+    hs.alpha = in.alpha;
+    hs.plate_count = in.plate_count;
+    hs.bullet_speed = in.bullet_speed;
+    hs.latency = in.latency;
+    hs.sigma_center = in.sigma_center;
+    hs.sigma_radius = in.sigma_radius;
+    hs.sigma_theta = in.sigma_theta;
+    hs.sigma_omega = in.sigma_omega;
+    for (int s = 0; s < 8; ++s) hs.plate_z_offset[s] = in.plate_z_offset[s];
+    hs.geom = in.geom;
+    // 初始锁定：用最正对板的一次性弹道解取得统一预测时刻，再按面积选板。
+    if (!selector_.locked()) {
+      const hit_solver::Result acquire = hit_solver::solve(hs, nullptr);
+      if (!acquire.ok) {
         phase_ = FirePhase::AIMING;
         was_firing_ = false;
         out.stop_reason = StopReason::IDENTITY;
         return out;
       }
+      double area = 0.0;
+      selector_.update(hs, acquire.lead_time, in.muzzle, &area);
+      last_chosen_slot_ = selector_.slot();
+      last_chosen_area_ = area;
     }
-    int target_slot = -1;
-    double fire_offset = 0.0;
-    const auto sw_phase =
-        switch_ctrl_.update(pv, in.dt, &target_slot, &fire_offset);
-    out.engaged = true;
-    out.slot = target_slot;
-    out.fire_offset = fire_offset;
-    out.plan_start_delay = switch_ctrl_.last_plan_delay();
-    out.plan_margin = switch_ctrl_.last_value_margin();
-    out.plan_next_slot = switch_ctrl_.planned_next_slot();
-    out.switch_count = switch_ctrl_.switch_count();
 
-    // ---- 3) 弹道解 + 到达约束调度（统一预测时刻：发射调度延迟 + 飞行
-    //      时间 + 云台到达时间对应同一块板、同一命中时刻）----
-    double launch_delay = fire_offset + kFireLaunchDelay;
-    out.solve = hit_solver::solve_slot(hs, target_slot, launch_delay);
-    double arrival_extra = 0.0;  // 本帧到达约束顺延量（诊断）
+    // ---- 3) 弹道解（锁定板，统一预测时刻）+ 面积选板 + 到达约束调度 ----
+    double launch_delay = kFireLaunchDelay;
+    out.solve = hit_solver::solve_slot(hs, selector_.slot(), launch_delay);
+    int target_slot = selector_.slot();
+    double locked_area = 0.0;
     if (out.solve.ok) {
-      // 云台从当前角度以 kGimbalSlewRate 沿最短弧转向命中时刻瞄准点
-      // （仿真实际响应模型：匀速限速跟随，无滞后常数）。若按当前命中
-      // 时刻到不了，把发射调度延迟顺延到"到达即命中"的新命中时刻并
-      // 重解弹道——预测时刻改变后板位置按同一几何链重新计算（同一块
-      // 板）。顺延量逐帧从当前云台误差重算（云台逼近时单调减小，不
-      // 跨帧累积），并受 kMaxArrivalDelayS 上限约束。
+      // 统一预测时刻选板：在锁定板命中时刻比较全部板真实投影面积。
+      target_slot = selector_.update(hs, out.solve.lead_time, in.muzzle,
+                                     &locked_area);
+      if (target_slot != last_chosen_slot_ && last_chosen_slot_ >= 0) {
+        std::cout << "[switch] area " << last_chosen_slot_ << "->"
+                  << target_slot << " A=" << last_chosen_area_ << "->"
+                  << locked_area << " count=" << selector_.switch_count()
+                  << "\n";
+      }
+      last_chosen_slot_ = target_slot;
+      last_chosen_area_ = locked_area;
+      if (target_slot != selector_.slot() ||
+          target_slot != (out.solve.ok ? out.solve.slot : -1)) {
+        // 目标板改变：同一命中时刻口径重解该板（选板与弹道同一块板）。
+        out.solve = hit_solver::solve_slot(hs, target_slot, launch_delay);
+      }
+      // 到达约束调度：云台从当前角度以 kGimbalSlewRate 沿最短弧转向
+      // 命中时刻瞄准点（仿真实际响应模型：匀速限速跟随，无滞后常数）。
+      // 若按当前命中时刻到不了，把发射调度延迟顺延到"到达即命中"的新
+      // 命中时刻并重解弹道——预测时刻改变后板位置按同一几何链重新计算
+      // （同一块板）。顺延量逐帧从当前云台误差重算（云台逼近时单调
+      // 减小，不跨帧累积），并受 kMaxArrivalDelayS 上限约束。
+      double arrival_extra = 0.0;
       for (int i = 0; i < kArrivalIterations; ++i) {
         const double ay =
             std::atan2(out.solve.aim_point.y(), out.solve.aim_point.x());
@@ -271,15 +275,15 @@ class Controller {
       }
       was_delaying_ = arrival_extra > 1e-3;
     }
-    out.fire_offset = launch_delay - kFireLaunchDelay;  // 实际发射调度延迟（含到达约束）
+    out.engaged = true;
+    out.slot = target_slot;
+    out.locked_area = locked_area;
+    out.switch_count = selector_.switch_count();
+    out.fire_offset = launch_delay - kFireLaunchDelay;  // 到达约束顺延量
     out.t_fire = in.latency + launch_delay;  // 实际发射时刻
     out.t_hit = out.solve.ok ? out.solve.lead_time : 0.0;  // 命中时刻
 
     // ---- 4) 视线角速度（诊断）+ 开火状态机（进入/保持双阈值滞回）----
-    const bool switching =
-        sw_phase == plate_value::SwitchController::Phase::TURNING;
-    const bool waiting =
-        sw_phase == plate_value::SwitchController::Phase::WAITING;
     const bool keep = was_firing_;
     double aim_yaw = 0.0;
     double aim_pitch = 0.0;
@@ -324,14 +328,7 @@ class Controller {
                                 : std::max(rate_yaw_, rate_pitch_);
 
     bool shoot = false;
-    if (switching) {
-      phase_ = FirePhase::SWITCHING;
-      out.stop_reason = StopReason::NONE;
-    } else if (waiting) {
-      // 计划内等待：停火但不重置射击计时——等待结束立即恢复 10 Hz 节奏。
-      phase_ = FirePhase::WAITING;
-      out.stop_reason = StopReason::NONE;
-    } else if (stable_ < kFireStableFrames) {
+    if (stable_ < kFireStableFrames) {
       phase_ = FirePhase::AIMING;
       out.stop_reason = StopReason::UNSTABLE;
     } else if (!out.solve.ok || !out.solve.feasible) {
@@ -364,8 +361,7 @@ class Controller {
   }
 
  private:
-  plate_value::SwitchController switch_ctrl_;
-  hit_solver::PlateLock acquire_lock_;  // 仅初始锁定用（一次性选板解）
+  plate_value::AreaSelector selector_;
   FirePhase phase_ = FirePhase::AIMING;
   bool was_firing_ = false;
   int stable_ = 0;
@@ -380,6 +376,8 @@ class Controller {
   double prev_yaw_ = 0.0;
   double prev_pitch_ = 0.0;
   bool was_delaying_ = false;   // [arrive] 顺延事件诊断状态
+  int last_chosen_slot_ = -1;   // [switch] area 事件日志状态
+  double last_chosen_area_ = 0.0;
 };
 
 }  // namespace rotating_fire
