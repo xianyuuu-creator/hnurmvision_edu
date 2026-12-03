@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 
 #include <Eigen/Core>
 
@@ -55,6 +56,9 @@ constexpr int kFireStableFrames = 3;             // 连续有效帧门
 constexpr double kGimbalSlewRate = 2.5;          // rad/s，仿真 vehicle.gimbal_rotation_speed
 constexpr int kArrivalIterations = 4;            // 到达约束-弹道耦合迭代上限
 constexpr double kArrivalTolS = 0.005;           // s，到达约束收敛门
+constexpr double kMaxArrivalDelayS = 0.30;       // s，到达约束单次顺延上限（防无限
+                                                 // 顺延：云台真赶不上时由开火门
+                                                 // 兜底，不无限推迟命中时刻）
 // 发弹延迟（开火指令 → 弹丸实际出膛，s）：时间链中唯一未实测项，标定
 // 常数；t_fire = latency + fire_offset + kFireLaunchDelay、t_hit =
 // t_fire + t_flight，瞄准点与命中预测按同一 t_hit 解算——四个时间项
@@ -115,6 +119,9 @@ struct Output {
                                // 发弹延迟）
   double t_hit = 0.0;          // 弹丸命中时刻（= t_fire + t_flight）
   double plan_start_delay = 0.0;  // 最近一次计划的启动延迟 τ*（诊断）
+  double plan_margin = 0.0;       // 最优候选相对留守的价值优势（诊断）
+  int plan_next_slot = -1;        // 最近一次计划的目标板槽位（诊断）
+  int switch_count = 0;           // 切换启动次数（诊断）
   hit_solver::Result solve;    // 弹道解（aim_point/pitch/t_flight/feasible/aim_sigma）
   // 视线角速度（rad/s，命中时刻瞄准线的解析角速度，诊断量级）与云台
   // 命令角（世界口径：cmd = 命中时刻瞄准角，无固定前馈；发射调度延迟
@@ -221,17 +228,22 @@ class Controller {
     out.slot = target_slot;
     out.fire_offset = fire_offset;
     out.plan_start_delay = switch_ctrl_.last_plan_delay();
+    out.plan_margin = switch_ctrl_.last_value_margin();
+    out.plan_next_slot = switch_ctrl_.planned_next_slot();
+    out.switch_count = switch_ctrl_.switch_count();
 
     // ---- 3) 弹道解 + 到达约束调度（统一预测时刻：发射调度延迟 + 飞行
     //      时间 + 云台到达时间对应同一块板、同一命中时刻）----
     double launch_delay = fire_offset + kFireLaunchDelay;
     out.solve = hit_solver::solve_slot(hs, target_slot, launch_delay);
+    double arrival_extra = 0.0;  // 本帧到达约束顺延量（诊断）
     if (out.solve.ok) {
       // 云台从当前角度以 kGimbalSlewRate 沿最短弧转向命中时刻瞄准点
       // （仿真实际响应模型：匀速限速跟随，无滞后常数）。若按当前命中
-      // 时刻到不了，把发射调度延迟顺延到"到达即开火"的新命中时刻并
+      // 时刻到不了，把发射调度延迟顺延到"到达即命中"的新命中时刻并
       // 重解弹道——预测时刻改变后板位置按同一几何链重新计算（同一块
-      // 板），弹道迭代与几何预测不脱节。
+      // 板）。顺延量逐帧从当前云台误差重算（云台逼近时单调减小，不
+      // 跨帧累积），并受 kMaxArrivalDelayS 上限约束。
       for (int i = 0; i < kArrivalIterations; ++i) {
         const double ay =
             std::atan2(out.solve.aim_point.y(), out.solve.aim_point.x());
@@ -241,10 +253,23 @@ class Controller {
                        out.solve.pitch_angle - in.gimbal_pitch_rad) /
             kGimbalSlewRate;
         if (!(t_rem > 0.0) || t_slew <= t_rem + kArrivalTolS) break;
-        launch_delay += t_slew - t_rem;
+        const double extra =
+            std::min(t_slew - t_rem, kMaxArrivalDelayS - arrival_extra);
+        if (extra <= kArrivalTolS) break;
+        launch_delay += extra;
+        arrival_extra += extra;
         out.solve = hit_solver::solve_slot(hs, target_slot, launch_delay);
         if (!out.solve.ok) break;
       }
+      // 顺延事件诊断：只在顺延出现/结束时各打一条，记录量级。
+      if (arrival_extra > 1e-3 && !was_delaying_) {
+        std::cout << "[arrive] slot=" << target_slot
+                  << " delay=" << arrival_extra << "s\n";
+      }
+      if (arrival_extra <= 1e-3 && was_delaying_) {
+        std::cout << "[arrive] slot=" << target_slot << " delay=0s\n";
+      }
+      was_delaying_ = arrival_extra > 1e-3;
     }
     out.fire_offset = launch_delay - kFireLaunchDelay;  // 实际发射调度延迟（含到达约束）
     out.t_fire = in.latency + launch_delay;  // 实际发射时刻
@@ -354,6 +379,7 @@ class Controller {
   bool has_prev_gimbal_ = false;
   double prev_yaw_ = 0.0;
   double prev_pitch_ = 0.0;
+  bool was_delaying_ = false;   // [arrive] 顺延事件诊断状态
 };
 
 }  // namespace rotating_fire

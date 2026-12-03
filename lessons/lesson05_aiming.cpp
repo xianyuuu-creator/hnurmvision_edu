@@ -403,11 +403,25 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     if (rf_out.phase == rotating_fire::FirePhase::SWITCHING &&
         !prev_rf_switching) {
       switch_start_img_s = t_img_s;
-      std::cout << "[switch] start slot=" << rf_out.slot
-                << " tau*_at_start=" << rf_out.plan_start_delay
+      // 换板事件诊断：开始时刻（图像时戳）+ 计划目标/τ*/价值优势 +
+      // 历史切换次数 + 当前板最后一发间隔。
+      std::cout << "[switch] start t=" << t_img_s
+                << " slot=" << rf_out.slot
+                << " planned=" << rf_out.plan_next_slot
+                << " tau*=" << rf_out.plan_start_delay
+                << " margin=" << rf_out.plan_margin
+                << " count=" << rf_out.switch_count
                 << " A_last_shot="
                 << (last_shot_img_s >= 0.0 ? t_img_s - last_shot_img_s : -1.0)
                 << "s_ago\n";
+    }
+    if (!(rf_out.phase == rotating_fire::FirePhase::SWITCHING) &&
+        prev_rf_switching) {
+      // 换板完成事件诊断：转动时长（开始→结束）。
+      std::cout << "[switch] done dur="
+                << (switch_start_img_s >= 0.0 ? t_img_s - switch_start_img_s
+                                              : -1.0)
+                << "s slot=" << rf_out.slot << "\n";
     }
     if (rf_out.shoot && prev_rf_switching) {
       std::cout << "[switch] B first shot slot=" << rf_out.slot << " gap="

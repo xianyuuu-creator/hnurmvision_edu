@@ -40,9 +40,8 @@ namespace training {
 namespace plate_value {
 
 // ---- 决策参数（集中配置）----
-constexpr double kGimbalMaxYawRate = 2.5;     // rad/s，云台 yaw 最大角速度（规划口径）
-constexpr double kGimbalMaxPitchRate = 2.0;   // rad/s，云台 pitch 最大角速度
-constexpr double kGimbalMaxAccel = 15.0;      // rad/s²，云台最大角加速度（规划口径）
+constexpr double kGimbalMaxYawRate = 2.5;     // rad/s，云台最大角速度（仿真实际值，
+                                              // 合成四元数沿最短弧匀速逼近）
 constexpr int kTurnIterations = 12;           // 转动时间迭代上限
 constexpr double kTurnConvergeEps = 1e-3;     // s，转动时间收敛门
 constexpr double kArrivalAlignTol = 0.05;     // rad，到达判定（反馈与目标方位差）
@@ -59,7 +58,9 @@ constexpr double kSwitchCost = 0.06;          // 预期伤害份额，切换成�
                                               // 转移，价值函数中扣除；待仿真标定）
 constexpr int kSwitchConfirmFrames = 3;       // 连续确认帧数
 constexpr double kSwitchCooldown = 0.30;      // s，切换冷却（防振荡）
-constexpr int kStartConfirmFrames = 3;        // 启动确认帧（提前量计入 τ*）
+// 切换启动提前量：τ* 落在"一个 τ 网格步长 + 两帧"内即启动（不叠加单独
+// 启动确认）。注意旧口径 3 帧 = 0.0999 s < τ 网格步长 0.10 s，τ*=0.1 的
+// 计划永远不"到期"，切换被量化卡 3 帧——这正是换板等待过长的原因之一。
 constexpr double kMaxImpactAngle = 1.047;     // rad = 60°，与 hit_solver 同门
 
 struct Input {
@@ -136,26 +137,25 @@ inline int next_slot(const Input& in, int slot_a) {
   return ((slot_a - dir) % n + n) % n;
 }
 
-// ---- 云台运动模型（梯形/三角速度剖面，限最大速度与加速度）----
+// ---- 云台运动模型（与仿真实现一致：命令目标角以最大角速度沿最短弧
+//      匀速逼近，四元数 slerp 限速，无加速度段/惯性）----
 
-// 单轴最短转动时间（静止起步）。
-inline double axis_turn_time(double delta, double v_max, double a_max) {
+// 单轴最短转动时间（匀速限速模型）。
+inline double axis_turn_time(double delta, double v_max) {
   delta = std::abs(delta);
   if (!(delta > 0.0)) return 0.0;
-  if (!(v_max > 0.0 && a_max > 0.0)) return 1e9;
-  const double d_full = v_max * v_max / a_max;  // 加速+减速全程覆盖的距离
-  if (delta < d_full) return 2.0 * std::sqrt(delta / a_max);  // 三角剖面
-  return 2.0 * v_max / a_max + (delta - d_full) / v_max;      // 梯形剖面
+  if (!(v_max > 0.0)) return 1e9;
+  return delta / v_max;
 }
 
-// 双轴（yaw + pitch）同时转动：取两轴最长时间；yaw 走最短圆周路径。
+// 双轴（yaw + pitch）同时转动：仿真沿合成四元数最短弧以 2.5 rad/s 匀速
+// 逼近，总转动角 ≈ hypot(Δyaw, Δpitch)；yaw 走最短圆周路径。换板提前量
+// 由此按云台实际转向速度计算（不再用比仿真慢的梯形/加速度模型——旧
+// 模型高估转动时间，导致切换启动偏晚、到达时错过下一板峰值）。
 inline double gimbal_turn_time(double yaw0, double pitch0, double yaw1,
                                double pitch1) {
-  const double ty = axis_turn_time(wrap_pi(yaw1 - yaw0), kGimbalMaxYawRate,
-                                   kGimbalMaxAccel);
-  const double tp = axis_turn_time(pitch1 - pitch0, kGimbalMaxPitchRate,
-                                   kGimbalMaxAccel);
-  return std::max(ty, tp);
+  return std::hypot(wrap_pi(yaw1 - yaw0), pitch1 - pitch0) /
+         kGimbalMaxYawRate;
 }
 
 // ---- 云台转动时间迭代 ----
@@ -306,7 +306,6 @@ class SwitchController {
     last_dir_ = 0;
     turn_rem_ = 0.0;
     wait_rem_ = 0.0;
-    start_confirm_ = 0;
     switch_confirm_ = 0;
     switch_candidate_ = -1;
     wait_confirm_ = 0;
@@ -322,7 +321,6 @@ class SwitchController {
     phase_ = Phase::ATTACK;
     turn_rem_ = 0.0;
     wait_rem_ = 0.0;
-    start_confirm_ = 0;
     switch_confirm_ = 0;
     switch_candidate_ = -1;
     wait_confirm_ = 0;
@@ -340,6 +338,8 @@ class SwitchController {
   // 提前规划下一块板：最近一次滚动决策给出的下一目标板槽位（-1 = 暂无）。
   // 规划在攻击 A 期间每帧维护，云台在 τ* 到期时开始转向准备。
   int planned_next_slot() const { return planned_next_slot_; }
+  // 切换启动次数（诊断：换板频率/卡顿的直接证据）。
+  int switch_count() const { return switch_count_; }
 
   // 每帧调用（RM 接管中）。输出本帧应瞄准的槽位与额外开火延迟
   // （TURNING 期 = 剩余转动时间，用于把瞄准点预测到到达时刻）。
@@ -419,16 +419,27 @@ class SwitchController {
       planned_next_slot_ = best_j;
       // 紧急：A 的当前命中已不可行。不再无条件转下一块板——继续攻击的
       // 价值已含等待 A 重新可命中的射击（不可行帧 P_hit=0），紧急切换
-      // 只在"立即转向下一块板"的价值确实更高时免确认启动；A 即将转回
-      // 正对时继续按 stay/wait 计划执行，不得放弃 A。
+      // 只在"立即转向某候选板"的价值确实更高时免确认启动；候选评估
+      // **全部其他板**（τ=0）取价值最大者，而不是只转旋转方向上的
+      // next_slot（next_slot 可能已转出，盲转会浪费一次转动）。A 即将
+      // 转回正对时继续按 stay/wait 计划执行，不得放弃 A。
       const hit_solver::Result ra =
           hit_solver::solve_slot(hs, slot_a_, in.fire_launch_delay);
       bool emergency = false;
+      int em_slot = next_slot(in, slot_a_);
       if (!ra.feasible) {
-        const double v_em = switch_value(in, hs, slot_a_,
-                                         next_slot(in, slot_a_), 0.0,
-                                         gimbal_err);
-        emergency = v_em > v_stay + kSwitchValueMargin;
+        double em_v = -1e9;
+        for (int j = 0; j < in.plate_count; ++j) {
+          if (j == slot_a_) continue;
+          const double v =
+              switch_value(in, hs, slot_a_, j, 0.0, gimbal_err);
+          if (v > em_v) {
+            em_v = v;
+            em_slot = j;
+          }
+        }
+        emergency = em_v > v_stay + kSwitchValueMargin;
+        if (emergency) planned_next_slot_ = em_slot;  // 诊断与执行一致
       }
       // 切换候选确认：价值滞回 + 连续确认（防边界带反复抢占）。
       if (best_j >= 0 && best_v - v_stay > kSwitchValueMargin) {
@@ -449,18 +460,16 @@ class SwitchController {
         wait_confirm_ = 0;
       }
       // 启动条件：τ* 落在确认帧提前量内（确认完成时仍不晚于最优启动），
-      // 冷却期内不再次切换。
+      // 冷却期内不再次切换。3 帧价值优势确认已保证稳定性，到期即启动，
+      // 不再叠加 3 帧启动确认——旧链路（确认 3 + 启动 3 ≈ 0.2 s）造成
+      // 换板等待过长、到达时错过下一板峰值。
       const bool ready =
           switch_confirm_ >= kSwitchConfirmFrames &&
-          best_tau <= kStartConfirmFrames * std::max(dt, 0.0) &&
+          best_tau <=
+              std::max(kSwitchTauStep, 2.0 * std::max(dt, 0.0)) + 1e-9 &&
           cooldown_left_ <= 0.0;
-      if (ready) {
-        ++start_confirm_;
-      } else {
-        start_confirm_ = 0;
-      }
-      if (emergency || (ready && start_confirm_ >= kStartConfirmFrames)) {
-        const int j = emergency ? next_slot(in, slot_a_) : best_j;
+      if (emergency || ready) {
+        const int j = emergency ? em_slot : best_j;
         // 以当前时刻重算转向计划（τ=0），转动期间板继续旋转。
         const TurnPlan tp =
             turn_plan(in, hs, j, in.gimbal_bearing_rad, in.gimbal_pitch_rad,
@@ -469,7 +478,7 @@ class SwitchController {
           phase_ = Phase::TURNING;
           slot_b_ = j;
           turn_rem_ = tp.t_turn;
-          start_confirm_ = 0;
+          ++switch_count_;
           switch_confirm_ = 0;
           switch_candidate_ = -1;
           wait_confirm_ = 0;
@@ -536,10 +545,10 @@ class SwitchController {
   int last_dir_ = 0;
   double turn_rem_ = 0.0;
   double wait_rem_ = 0.0;         // s，等待剩余（WAITING 期锁定）
-  int start_confirm_ = 0;         // 启动切换的连续确认帧数
   int switch_confirm_ = 0;        // 候选板价值优势连续确认帧数
   int switch_candidate_ = -1;     // 待确认的更优板
   int wait_confirm_ = 0;          // 等待策略价值优势连续确认帧数
+  int switch_count_ = 0;          // 切换启动次数（诊断）
   double cooldown_left_ = 0.0;    // s，切换冷却剩余
   double last_plan_delay_ = 0.0;      // 最近一次计划启动延迟（诊断）
   double last_value_margin_ = 0.0;    // 最近一次最优动作收益（诊断）
