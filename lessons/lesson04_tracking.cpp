@@ -649,7 +649,9 @@ void print_rm_debug(const rotation::Model& rm, const TrackingState& state) {
             << " omega=" << rm.omega() << "rad/s"
             << " omega_sigma=" << rm.omega_sigma() << "rad/s"
             << " alpha=" << rm.alpha() << "rad/s^2"
-            << " hold=" << rm.hold_seconds() << "s";
+            << " hold=" << rm.hold_seconds() << "s"
+            << " data_age=" << rm.data_age_s(rm.ref_time()) << "s"
+            << " reanchors=" << rm.reanchor_count();
   if (state.has_prediction) {
     cv::Point2f box_center(0.0f, 0.0f);
     for (const auto& corner : state.predicted_corners) {
@@ -707,8 +709,19 @@ std::optional<Target> lesson04_tracking(
   //     条件（过期即退回 CA）。板数 N 由车辆模型配置读入。
   state.rotation.set_plate_count(kPlateCount);
   // 换靶/重置代际变化 → 物理板身份作废：清空随板安装几何。
+  // 模型重置事件日志（仅事件时打印，原因=持续失配/手动 reset）。
   if (state.rotation_generation != state.rotation.generation()) {
+    const bool first = state.rotation_generation < 0;
     state.rotation_generation = state.rotation.generation();
+    if (!first) {
+      std::cout << "[rm-life] REINITIALIZING gen=" << state.rotation_generation
+                << " reason="
+                << (state.rotation.last_reanchor_reason() ==
+                            rotation::Model::ReanchorReason::MISMATCH
+                        ? "mismatch"
+                        : "reset")
+                << " reanchors=" << state.rotation.reanchor_count() << "\n";
+    }
     state.plate_geom.reset();
   }
   for (const Observation& o : observations) {
@@ -721,6 +734,34 @@ std::optional<Target> lesson04_tracking(
                               state.rotation.center(),
                               state.rotation.theta_at(timestamp), kPlateCount);
     }
+  }
+  // ---- 整车模型生命周期（状态由模型导出；转换时才记录日志）----
+  {
+    const auto life_name = [](TrackingState::RmLifecycle s) -> const char* {
+      switch (s) {
+        case TrackingState::RmLifecycle::INITIALIZING: return "INITIALIZING";
+        case TrackingState::RmLifecycle::TRACKING: return "TRACKING";
+        case TrackingState::RmLifecycle::COASTING: return "COASTING";
+        case TrackingState::RmLifecycle::REINITIALIZING: return "REINITIALIZING";
+      }
+      return "?";
+    };
+    const TrackingState::RmLifecycle prev_life = state.rm_lifecycle;
+    TrackingState::RmLifecycle next_life;
+    if (!state.rotation.valid()) {
+      next_life = TrackingState::RmLifecycle::INITIALIZING;
+    } else if (state.rotation.data_age_s(timestamp) > rotation::kCoastEnterS) {
+      next_life = TrackingState::RmLifecycle::COASTING;
+    } else {
+      next_life = TrackingState::RmLifecycle::TRACKING;
+    }
+    if (next_life != prev_life) {
+      std::cout << "[rm-life] " << life_name(prev_life) << " -> "
+                << life_name(next_life)
+                << " data_age=" << state.rotation.data_age_s(timestamp) << "s"
+                << " reanchors=" << state.rotation.reanchor_count() << "\n";
+    }
+    state.rm_lifecycle = next_life;
   }
   state.model_selector.update(state.rotation.omega(),
                               state.rotation.predict_ok(timestamp));

@@ -18,7 +18,9 @@
 //   3) ω/α 回归：加权最小二乘 + 鲁棒重加权 + 硬拒（|r|>4σ 置 0）+ 留一法
 //      前向验证。
 //   4) 输出：theta_at(t) 由持久锚点外推（跨 refit 连续，无 ±π/2 跳变）；
-//      predict_ok 由不确定度决定外推有效期（上限 1 s），过期即停用。
+//      predict_ok 外推上界：TRACKING 期 = 不确定度推导的 hold_s_；
+//      COASTING 期（距最近被接受样本 > kCoastEnterS，短时漏检）=
+//      kCoastHoldMax，超过才过期停用（开火由 aim_sigma 置信门控）。
 //
 #include "types.hpp"
 
@@ -68,8 +70,14 @@ constexpr double kMaxRadiusStep = 0.02; // m，半径每次拟合的最大平滑
 // 只防窗口更新的小幅跳变，不拖慢初始收敛）。
 // 拟合与当前估计差超过它视为换靶/初始收敛，直接采纳；否则限步长平滑。
 constexpr double kCenterReinitJump = 1.0;  // m
-// 长期失效后丢弃旧相位基准与槽位赋值重新关联的时长。
-constexpr double kStaleReanchorS = 1.5;    // s
+// REINITIALIZING 触发：样本持续到达但没有一条被接受（持续失配）的时长。
+// 无数据不触发（COASTING）；单帧离群/单块板关联失败不会积累到此条件。
+constexpr double kReanchorMismatchS = 1.2;  // s
+// COASTING 进入：距最近一次被接受样本的时长。
+constexpr double kCoastEnterS = 0.4;        // s
+// COASTING 外推上限：短时漏检期间模型继续输出预测（开火由 aim_sigma
+// 置信门控），超过后 predict_ok 过期、上层退回 CA。
+constexpr double kCoastHoldMax = 3.0;       // s
 constexpr double kHardRejectSigma = 4.0;   // 回归硬拒：|r| > 4σ 置 0 再拟合
 // 连续时间估计先验权重：GN 代价中向"上一帧已接受估计"加 Tikhonov 项
 // λ·(‖C−C_prev‖²+(r−r_prev)²)。部分弧上 (Cx,r) 弱可观测，无先验时 GN
@@ -85,7 +93,7 @@ constexpr double kOmegaDriftPrior = 0.1;// rad/s，未建模角速度漂移先�
 // 未收敛期引导 ω（yaw 速率中位数，比真值低 ~22%）的偏差尺度：
 // 纳入关联置信度（槽位选择仍正确），收敛后该项为 0。
 constexpr double kGuideBiasOmega = 0.3;  // rad/s
-constexpr double kHoldMax = 1.0;        // s，模型外推硬上限（与整车保持超时同源）
+constexpr double kHoldMax = 1.0;        // s，TRACKING 期模型外推硬上限（不确定度上界）
 constexpr double kForwardSigma = 3.0;   // 前向预测验证的 σ 倍数
 
 class Model {
@@ -125,12 +133,30 @@ class Model {
   // 最近一次 add 的观测是否被接受为可靠样本（可信度状态机的证据）。
   bool accepted_last_add() const { return accepted_last_add_; }
 
+  // 生命周期诊断：距最近一次被接受样本的时长（s）；COASTING 判据。
+  double data_age_s(TimePoint now) const {
+    if (last_accept_t_s_ < 0.0) return 1e9;
+    return dt_seconds(now, t0_) - last_accept_t_s_;
+  }
+  // 重新初始化诊断：最近一次重锚原因与累计次数。
+  enum class ReanchorReason { NONE, MISMATCH };
+  ReanchorReason last_reanchor_reason() const { return last_reanchor_reason_; }
+  int reanchor_count() const { return reanchor_count_; }
 
-  // 此刻是否仍可用该模型做有界预测（valid + 不确定度决定的外推有效期）。
+
+  // 此刻是否仍可用该模型做有界预测（valid + 外推有效期）。TRACKING 期
+  // 上界 = 不确定度推导的 hold_s_；COASTING 期（距最近被接受样本超过
+  // kCoastEnterS）上界 = kCoastHoldMax——短时漏检继续输出全板预测，
+  // 开火置信由 aim_sigma 门控，恢复后按持久锚点重新关联。
   bool predict_ok(TimePoint now) const {
     if (!valid_ || !has_theta_) return false;
     const double dt = dt_seconds(now, last_rel_tp_);
-    return dt >= -1e-3 && dt <= hold_s_;
+    if (!(dt >= -1e-3)) return false;
+    const double data_age =
+        last_accept_t_s_ >= 0.0 ? dt_seconds(now, t0_) - last_accept_t_s_ : 0.0;
+    const double bound =
+        (data_age > kCoastEnterS) ? kCoastHoldMax : hold_s_;
+    return dt <= bound;
   }
   double hold_seconds() const { return hold_s_; }
 
@@ -186,6 +212,9 @@ class Model {
     has_center_ = false;
     has_theta_ = false;
     accepted_last_add_ = false;
+    last_accept_t_s_ = -1.0;
+    last_reanchor_reason_ = ReanchorReason::NONE;
+    reanchor_count_ = 0;
     last_valid_tp_ = TimePoint{};
     for (int s = 0; s < 8; ++s) {
       z_off_[s] = 0.0;
@@ -230,40 +259,52 @@ class Model {
     return w_slot * w_unc * w_norm;
   }
 
-  void refit() {
-    valid_ = false;
+  void refit_body() {
+    // 有效性锁存：valid_ 只在 reset()/重锚/换靶时清除；单次 refit 失败
+    // （如断链重启后可靠样本不足、回归门控暂拒）不清除——预测可用性由
+    // predict_ok 时界统一判定，避免恢复期有效模型被单帧拟合失败推翻。
     fail_reason_ = 0;
     accepted_last_add_ = false;
     const std::size_t n = window_.size();
 
-    // 换靶后旧相位基准会让新目标样本永远关联失败：失效超时则丢弃
-    // 相位基准与全部槽位赋值，窗口保留供圆拟合重新收敛。
-    if (has_theta_ && !window_.empty() &&
-        last_valid_tp_.time_since_epoch().count() != 0) {
-      const double since_valid_s =
-          window_.back().t_s - dt_seconds(last_valid_tp_, t0_);
-      if (since_valid_s > kStaleReanchorS) {
-        has_theta_ = false;
-        theta_ref_ = 0.0;
-        t_ref_s_ = 0.0;
-        omega_ = 0.0;
-        alpha_ = 0.0;
-        omega_sigma_ = 1e9;
-        theta_sigma_ = 1e9;
-        alpha_sigma_ = 1e9;
-        hold_s_ = 0.0;
-        ++generation_;  // 换靶：物理板身份作废，上层清空随板参数。
-        // 换靶：每板高度偏移随物理板身份作废。
-        for (int s = 0; s < 8; ++s) {
-          z_off_[s] = 0.0;
-          has_z_[s] = false;
-        }
-        for (Sample& smp : window_) {
-          smp.assigned = false;
-          smp.theta = 0.0;
-          smp.weight = 0.0;
-          smp.seg_break = false;
-        }
+    // 重新初始化（REINITIALIZING）只由"持续失配"触发：样本持续到达但
+    // 连续被拒（关联/圆拟合/门控全拒）的 streak 跨度超过
+    // kReanchorMismatchS——真实运动变化（换车/圆心变化/转向）都表现为
+    // 持续失配。窗口域计数天然区分无数据与拒收流：全丢（COASTING）期间
+    // 无新样本，恢复后的第一条样本即使距上一接受样本 2 s，只要上一
+    // 样本是被接受的，streak 长度 1、跨度 0，不触发；单帧离群/单块板
+    // 关联失败同样不积累。旧实现用"距上次有效拟合 >1.5s"或"窗口最新
+    // 样本与上次接受样本的时间差"判重锚，无数据恢复与拒收流都会被清空
+    // 相位/槽位/几何——这是预测框整体消失与重复初始化的根因。
+    double reject_span = 0.0;
+    for (std::size_t k = n; k-- > 0;) {
+      if (window_[k].weight >= kChainWeightMin) break;
+      if (k < n - 1) reject_span = window_.back().t_s - window_[k].t_s;
+    }
+    if (has_theta_ && reject_span > kReanchorMismatchS) {
+      has_theta_ = false;
+      theta_ref_ = 0.0;
+      t_ref_s_ = 0.0;
+      omega_ = 0.0;
+      alpha_ = 0.0;
+      omega_sigma_ = 1e9;
+      theta_sigma_ = 1e9;
+      alpha_sigma_ = 1e9;
+      hold_s_ = 0.0;
+      valid_ = false;  // 模型状态已清空，锁存同步失效（INITIALIZING）
+      ++generation_;  // 换靶：物理板身份作废，上层清空随板参数。
+      last_reanchor_reason_ = ReanchorReason::MISMATCH;
+      ++reanchor_count_;
+      // 换靶：每板高度偏移随物理板身份作废。
+      for (int s = 0; s < 8; ++s) {
+        z_off_[s] = 0.0;
+        has_z_[s] = false;
+      }
+      for (Sample& smp : window_) {
+        smp.assigned = false;
+        smp.theta = 0.0;
+        smp.weight = 0.0;
+        smp.seg_break = false;
       }
     }
 
@@ -574,9 +615,12 @@ class Model {
         has_last_good = true;
       }
     }
-    // 最新样本（本帧刚 add 的观测）是否被接受为可靠样本。
+    // 最近被接受样本的时刻（本帧任一观测被接受即更新；全部被拒则保持
+    // 上一接受时刻——持续失配计时的基准）。last_good_t 在上一循环里逐
+    // 样本推进，循环结束时 = 窗口内最近一次被接受样本的 t_s。
     accepted_last_add_ = !window_.empty() &&
                          window_.back().weight >= kChainWeightMin;
+    if (has_last_good) last_accept_t_s_ = last_good_t;
 
     // ---- 3) 最后一段（最近一次断链之后）的可靠样本集 ----
     std::vector<std::size_t> idx;
@@ -797,12 +841,38 @@ class Model {
       const double tol = std::max(kPhaseTol - kAssocSigma - sigma_theta, 0.05);
       double h = tol / (sigma_omega + kOmegaDriftPrior);
       h = tol / (sigma_omega + kOmegaDriftPrior + 0.5 * sigma_alpha * h);
-      hold_s_ = std::clamp(h, 0.0, kHoldMax);
+      // TRACKING 期：不确定度上界（槽位歧义门限前的外推时长）。
+      // COASTING 期（无新接受样本）：外推上限延长到 kCoastHoldMax——
+      // 短时漏检继续输出全板预测，开火置信由 aim_sigma 门控（σ 随无观测
+      // 时间增长），恢复观测后按持久锚点重新关联，不重新初始化。
+      const double data_age =
+          last_accept_t_s_ >= 0.0 ? window_.back().t_s - last_accept_t_s_ : 0.0;
+      hold_s_ = (data_age > kCoastEnterS)
+                    ? kCoastHoldMax
+                    : std::clamp(h, 0.0, kHoldMax);
     }
     // 有效性锁存：单次 refit 失败不清除，预测可用性由 predict_ok 时界统一判定。
     if (circle_ok) {
       valid_ = true;
       last_valid_tp_ = last_rel_tp_;  // 失效重锚定计时
+    }
+    refit_updated_ = true;
+  }
+
+  // 回归失败但观测被接受的兜底（见 refit 外层的锚点刷新）：被接受的
+  // 样本本身是与锚点预测一致的相位观测（关联残差 ≤ 门限），用它刷新
+  // 持久锚点（有限增益修正，非推翻）——外推从该样本继续，predict_ok
+  // 时界不会因"上一成功拟合锚点过旧"而错误过期，恢复期预测连续不消失。
+  void refit() {
+    refit_updated_ = false;
+    refit_body();
+    if (!refit_updated_ && accepted_last_add_ && has_theta_ &&
+        !window_.empty()) {
+      const Sample& s = window_.back();
+      theta_ref_ = s.theta;
+      t_ref_s_ = s.t_s;
+      last_rel_tp_ = t0_ + std::chrono::duration_cast<TimePoint::duration>(
+                               std::chrono::duration<double>(t_ref_s_));
     }
   }
 
@@ -817,6 +887,10 @@ class Model {
   bool has_center_ = false;
   bool has_theta_ = false;
   bool accepted_last_add_ = false;
+  bool refit_updated_ = false;  // 最近一次 refit 是否成功刷新持久状态
+  double last_accept_t_s_ = -1.0;  // 最近被接受样本的窗口时刻（t0 起算）
+  ReanchorReason last_reanchor_reason_ = ReanchorReason::NONE;
+  int reanchor_count_ = 0;
   Eigen::Vector3d center_ = Eigen::Vector3d::Zero();
   double radius_ = 0.21;
   double theta_ref_ = 0.0;       // 统一车辆相位（最近可靠样本处）

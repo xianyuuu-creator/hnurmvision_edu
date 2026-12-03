@@ -226,13 +226,7 @@ int main(int argc, char** argv) {
         };
         for (const auto& pp : tracking.plate_predictions) {
           if (!pp.has || pp.slot < 0) continue;
-          std::vector<cv::Point> pts;
-          pts.reserve(pp.corners.size());
-          for (const auto& corner : pp.corners) {
-            pts.emplace_back(cvRound(corner.x), cvRound(corner.y));
-          }
           const cv::Scalar color = kPlateColors[pp.slot % 8];
-          cv::polylines(input->image, pts, true, color, 1);
           const char* vis = "?";
           switch (pp.visibility) {
             case training::plate_geom::Visibility::VISIBLE: vis = "vis"; break;
@@ -243,9 +237,29 @@ int main(int argc, char** argv) {
           const char label =
               pp.slot < 4 ? static_cast<char>('A' + pp.slot)
                           : static_cast<char>('0' + pp.slot);
-          cv::putText(input->image, cv::format("%c %s", label, vis),
-                      pts[0] + cv::Point(10, -6), cv::FONT_HERSHEY_SIMPLEX,
-                      0.45, color, 1, cv::LINE_AA);
+          // 只画正面可见板的投影四边形：背面板/被遮挡板的投影角点绕向
+          // 反转（板背面朝相机时的透视结果），画框会呈现"反角度"的
+          // 错误观感——背面板只标投影中心 + 状态标签。
+          if (pp.visibility == training::plate_geom::Visibility::VISIBLE) {
+            std::vector<cv::Point> pts;
+            pts.reserve(pp.corners.size());
+            for (const auto& corner : pp.corners) {
+              pts.emplace_back(cvRound(corner.x), cvRound(corner.y));
+            }
+            cv::polylines(input->image, pts, true, color, 1);
+            cv::putText(input->image, cv::format("%c %s", label, vis),
+                        pts[0] + cv::Point(10, -6), cv::FONT_HERSHEY_SIMPLEX,
+                        0.45, color, 1, cv::LINE_AA);
+          } else if (pp.has_center) {
+            cv::circle(input->image,
+                       cv::Point(cvRound(pp.center.x), cvRound(pp.center.y)),
+                       2, color, -1);
+            cv::putText(input->image, cv::format("%c %s", label, vis),
+                        cv::Point(cvRound(pp.center.x) + 8,
+                                  cvRound(pp.center.y) - 6),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.45, color, 1,
+                        cv::LINE_AA);
+          }
         }
       }
 

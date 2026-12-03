@@ -51,6 +51,21 @@ struct TrackingState {
   // RotationModel 换靶/重置代际（跟踪 rotation.generation()，变化即清空
   // 随物理板身份绑定的安装几何）。
   int rotation_generation = -1;
+  // 整车模型生命周期（诊断/日志用；状态由模型本身导出）：
+  //   INITIALIZING   ：模型未收敛（valid=false），预测不可信；
+  //   TRACKING       ：模型有效且最近被接受样本 < kCoastEnterS；
+  //   COASTING       ：模型有效但短时无新接受样本（漏检/遮挡/背面），
+  //                    继续输出全板预测，开火由 aim_sigma 置信门控；
+  //   REINITIALIZING ：持续失配触发重锚（rotation::Model 内部判定，
+  //                    记录原因后回到 INITIALIZING）。
+  enum class RmLifecycle {
+    INITIALIZING,
+    TRACKING,
+    COASTING,
+    REINITIALIZING,
+  };
+  RmLifecycle rm_lifecycle = RmLifecycle::INITIALIZING;
+  int last_reanchor_count = -1;  // 重锚事件日志基准（诊断）
   // 整车模型驱动的每板安装几何（车体坐标系角点，随物理板身份持久）。
   plate_geom::Model plate_geom;
 
@@ -101,6 +116,7 @@ struct TrackingState {
   std::deque<PendingPrediction> pending_predictions;
 
   void reset() {
+    rm_lifecycle = RmLifecycle::INITIALIZING;
     initialized = false;
     last_update = TimePoint{};
     x.setZero();
