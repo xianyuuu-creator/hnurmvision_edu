@@ -28,7 +28,7 @@ using armor_plate::kWidth;
 using armor_plate::object_points;
 
 constexpr double kMaxDt = 0.5;               // s，超过就认为跟踪断掉
-constexpr double kLostTimeout = 0.35;        // s，短时漏检保持 EKF 外推，超时才重置
+constexpr double kLostTimeout = 0.2;         // s，无观测超过它彻底重置
 constexpr double kReprojectionLimit = 2.5;   // px，坏 PnP 会到 3.5px
 constexpr double kMaxTargetRange = 15.0;     // m，明显跑飞的结果直接丢弃
 constexpr double kAssociationGate = 0.15;    // m，欧氏粗门控，防换板/坏观测
