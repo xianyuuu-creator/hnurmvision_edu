@@ -38,7 +38,7 @@ inline double wrap_pi(double a) { return std::remainder(a, 2.0 * kPi); }
 constexpr double kAreaSwitchMargin = 0.15;  // 相对面积优势：候选面积需高出锁定板
                                             // 15% 才算"明显更优"（≈ 旧 0.10 rad
                                             // 入射角滞回口径）
-constexpr int kAreaConfirmFrames = 3;       // 候选连续更优帧数（防单帧噪声横跳）
+constexpr int kAreaConfirmFrames = 2;       // 候选连续更优帧数（防单帧噪声横跳）
 // 强制换板阈值：ρ = 锁定板投影面积 / 最大候选板投影面积 < kAreaForceRatio
 // 时直接启动换板（不等普通面积优势确认）。候选集 {0.8, 0.7, 0.6} 由
 // ρ(t) 离线扫描给出（统一矩形板 ω=2：ρ 在锁定板入射角 ~47° 跌破 1、
@@ -47,7 +47,7 @@ constexpr int kAreaConfirmFrames = 3;       // 候选连续更优帧数（防单
 // DPS 对比——0.7 为中间候选默认值，**非实测最优**；待带逐帧 ρ 日志的
 // 多轮仿真（每阈值 ≥2 轮）标定。
 constexpr double kAreaForceRatio = 0.7;
-constexpr int kAreaSwitchDwellFrames = 6;   // 换板短防抖（≈0.2 s @30 Hz）：强制与普通
+constexpr int kAreaSwitchDwellFrames = 2;   // 换板短防抖（≈0.2 s @30 Hz）：强制与普通
                                             // 两条切换路径共用（换板期间身份锁定，
                                             // 防阈值附近反复切换；安全路径不受限）
 
