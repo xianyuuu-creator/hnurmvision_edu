@@ -42,9 +42,9 @@ constexpr double kMahalanobisGate = 11.34;   // 3 自由度卡方 99%，硬门�
 // 原始图像四角（去畸变归一化坐标），矩形模型 + **当前帧 PnP 朝向**
 // （外部姿态输入，非滤波状态）+ 相机内参 + 位姿变换链的透视投影
 // （非线性），位置雅可比 + Joseph 形式协方差更新。
-constexpr double kProcessJerkVariance = 0.5;           // m^2/s^5，允许 CA-EKF 跟随平移靶变化的加速度
+constexpr double kProcessJerkVariance = 0.1;           // m^2/s^5，允许 CA-EKF 跟随平移靶变化的加速度
 constexpr double kEkfPixelNoise = 1.0;                 // px，角点测量噪声标准差（E029：按实际检测噪声口径）
-constexpr double kEkfCornerGate = 26.12;               // chi2(8, 0.999)，角点创新硬门控
+constexpr double kEkfCornerGate = 20.09;               // chi2(8, 0.999)，角点创新硬门控
 constexpr double kInitialPositionVariance = 0.10 * 0.10;  // m^2
 constexpr double kInitialVelocityVariance = 1.0 * 1.0;    // (m/s)^2
 constexpr double kInitialAccelerationVariance = 3.0 * 3.0;  // (m/s^2)^2
