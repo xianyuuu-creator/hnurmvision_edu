@@ -47,7 +47,7 @@ constexpr int kAreaConfirmFrames = 3;       // 候选连续更优帧数（防单
 // DPS 对比——0.7 为中间候选默认值，**非实测最优**；待带逐帧 ρ 日志的
 // 多轮仿真（每阈值 ≥2 轮）标定。
 constexpr double kAreaForceRatio = 0.7;
-constexpr int kAreaSwitchDwellFrames = 2;   // 换板短防抖（≈0.2 s @30 Hz）：强制与普通
+constexpr int kAreaSwitchDwellFrames = 6;   // 换板短防抖（≈0.2 s @30 Hz）：强制与普通
                                             // 两条切换路径共用（换板期间身份锁定，
                                             // 防阈值附近反复切换；安全路径不受限）
 
