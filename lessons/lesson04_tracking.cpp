@@ -777,6 +777,33 @@ std::optional<Target> hold_target(TrackingState& state, TimePoint timestamp) {
   return target;
 }
 
+ 
+// CA 短时漏检时，状态仍由 EKF 外推；同步重投影预测框，避免
+// mark_missed 清空框后出现间歇性消失。
+void draw_ca_hold_prediction(TrackingState& state, const Target& target,
+                             const Eigen::Quaterniond& q,
+                             const CameraCalibration& calibration) {
+  state.has_prediction = false;
+  state.plate_predictions.fill(TrackingState::PlatePrediction{});
+  double horizon = state.prediction_horizon;
+  if (!std::isfinite(horizon) || horizon <= 0.0) horizon = 0.25;
+  const Eigen::Vector3d predicted_position =
+      target.position + target.velocity * horizon +
+      0.5 * target.acceleration * horizon * horizon;
+  if (!predicted_position.allFinite() ||
+      !std::isfinite(state.last_plate_yaw)) return;
+  const auto corners = corners_world(predicted_position, state.last_plate_yaw);
+  std::array<cv::Point2f, 4> pixels{};
+  for (std::size_t i = 0; i < 4; ++i) {
+    const Eigen::Vector3d cam = world_to_camera(corners[i], q, calibration);
+    if (!(cam.z() > 0.05)) return;
+    pixels[i] = project_camera_point(cam, calibration);
+    if (!std::isfinite(pixels[i].x) || !std::isfinite(pixels[i].y)) return;
+  }
+  state.predicted_corners = pixels;
+  state.has_prediction = true;
+}
+
 void print_debug(const std::vector<Armor>& armors,
                  const std::vector<Observation>& observations,
                  const Observation& selected, const Target& target,
@@ -997,7 +1024,11 @@ std::optional<Target> lesson04_tracking(
         return vt;  // 无观测帧：RM 外推 hold
       }
     }
-    return hold_target(state, timestamp);
+    if (auto held = hold_target(state, timestamp)) {
+      draw_ca_hold_prediction(state, *held, q, calibration);
+      return held;
+    }
+    return std::nullopt;
   }
 
   // 2. 数据关联：用上一帧位置/速度预测当前位置，选最近的候选。
@@ -1017,7 +1048,11 @@ std::optional<Target> lesson04_tracking(
         return vt;  // 有新观测但 CA 门控拒绝
       }
     }
-    return hold_target(state, timestamp);
+    if (auto held = hold_target(state, timestamp)) {
+      draw_ca_hold_prediction(state, *held, q, calibration);
+      return held;
+    }
+    return std::nullopt;
   }
   const Observation& observation = *selected;
   state.has_reprojection_error = true;
@@ -1139,7 +1174,11 @@ std::optional<Target> lesson04_tracking(
         return vt;
       }
     }
-    return hold_target(state, timestamp);
+    if (auto held = hold_target(state, timestamp)) {
+      draw_ca_hold_prediction(state, *held, q, calibration);
+      return held;
+    }
+    return std::nullopt;
   }
   state.last_update = timestamp;
   state.has_last_seen = true;
