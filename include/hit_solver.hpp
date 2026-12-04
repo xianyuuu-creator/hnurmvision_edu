@@ -189,43 +189,8 @@ inline Eigen::Vector3d plate_velocity(const Input& in, double lead, int slot) {
 
 namespace {
 
-// 线段 muzzle→target 是否先穿过另一块装甲板。只检查命中点之前的
-// 交点，避免把目标板自身或目标板后方的板误判为遮挡。
-inline bool segment_hits_plate_before_target(
-    const Eigen::Vector3d& muzzle, const Eigen::Vector3d& target,
-    const PlatePose& blocker) {
-  const Eigen::Vector3d ray = target - muzzle;
-  const double denom = ray.dot(blocker.front_normal);
-  if (std::abs(denom) < 1e-9) return false;
-  const double t =
-      (blocker.position - muzzle).dot(blocker.front_normal) / denom;
-  if (!(t > 1e-4 && t < 1.0 - 1e-3)) return false;
-  const Eigen::Vector3d hit = muzzle + t * ray;
-  for (int k = 0; k < 4; ++k) {
-    const Eigen::Vector3d edge =
-        blocker.corners[(k + 1) % 4] - blocker.corners[k];
-    if (edge.cross(hit - blocker.corners[k])
-            .dot(blocker.front_normal) < -1e-8) {
-      return false;
-    }
-  }
-  return true;
-}
-
-inline bool occluded_by_other_plate(const Input& in, double lead, int slot,
-                                    const Eigen::Vector3d& muzzle,
-                                    const Eigen::Vector3d& target) {
-  const int count = std::min(in.plate_count, 8);
-  for (int other = 0; other < count; ++other) {
-    if (other == slot) continue;
-    const PlatePose blocker = plate_pose(in, lead, other);
-    if (segment_hits_plate_before_target(muzzle, target, blocker)) return true;
-  }
-  return false;
-}
-
-// 单板可命中性评估：正反面、射线与目标板交点、板内区域，以及其他
-// 装甲板对枪口视线的实际遮挡。
+// 单板可命中性评估（与 select_plate 同一几何口径：入射角 + 射线-板面
+// 交点 + 板内区域），无板锁。
 inline void eval_plate(const Input& in, double lead, int slot,
                        const Eigen::Vector3d& muzzle, double* out_impact,
                        bool* out_intersection_ok) {
@@ -263,16 +228,11 @@ inline void eval_plate(const Input& in, double lead, int slot,
   // 弹丸物理上打不到该板（入射角门只挡背面板；此处把"车身另一侧"也
   // 纳入命中判定，与画面可见性同一几何口径）。
   const Eigen::Vector3d center_lead = in.center + in.center_velocity * lead;
-  const bool front_facing =
+  const bool visible =
       plate_geom::visibility_of(g.corners, muzzle, center_lead) ==
       plate_geom::Visibility::VISIBLE;
-  const bool line_of_sight_clear =
-      front_facing &&
-      !occluded_by_other_plate(in, lead, slot, muzzle, g.position);
   if (out_impact) *out_impact = impact;
-  if (out_intersection_ok) {
-    *out_intersection_ok = inter_ok && inside && line_of_sight_clear;
-  }
+  if (out_intersection_ok) *out_intersection_ok = inter_ok && inside && visible;
 }
 
 // 逐板可命中性评估 + 命中板身份锁定：命中时刻位置、法线、射线-板面
@@ -288,7 +248,7 @@ inline int select_plate(const Input& in, double lead, const Eigen::Vector3d& muz
   };
   Eval evals[8];
   const int np = std::min(in.plate_count, 8);
-  int best_slot = -1;
+  int best_slot = 0;
   double best_impact = 1e9;
   bool best_feasible = false;
   for (int i = 0; i < np; ++i) {
@@ -303,10 +263,6 @@ inline int select_plate(const Input& in, double lead, const Eigen::Vector3d& muz
       best_feasible = true;
     }
   }
-
-  // 没有任何可见、无遮挡且几何可命中的板时，不允许退化到槽位 0。
-  // 保留已有锁定状态，等待下一帧重新出现有效候选。
-  if (!best_feasible) return -1;
 
   // ---- 命中板身份锁定 ----
   int chosen = best_slot;
@@ -366,13 +322,12 @@ inline int select_plate(const Input& in, double lead, const Eigen::Vector3d& muz
   return chosen;
 }
 
-inline bool fill_result(const Input& in, double t_flight, Result& out,
+inline void fill_result(const Input& in, double t_flight, Result& out,
                         PlateLock* lock) {
   const double lead = in.latency + t_flight;
   double impact = 0.0;
   bool inter_ok = false;
   const int slot = select_plate(in, lead, in.muzzle, &impact, &inter_ok, lock);
-  if (slot < 0) return false;
   const Eigen::Vector3d plate_pos = plate_position(in, lead, slot);
   const Eigen::Vector3d aim = plate_pos - in.muzzle;
   const double d = std::hypot(aim.x(), aim.y());
@@ -393,7 +348,6 @@ inline bool fill_result(const Input& in, double t_flight, Result& out,
                      in.sigma_radius * in.sigma_radius +
                      in.radius * in.radius * sigma_theta_hit2;
   out.aim_sigma = std::sqrt(var);
-  return true;
 }
 
 // 固定槽位解算：不经过选板/板锁，直接解 slot 的命中点与可命中性。
@@ -508,13 +462,15 @@ inline Result solve(const Input& in, PlateLock* lock = nullptr) {
     if (!std::isfinite(t_new) || t_new <= 0.0) return out;
     if (std::abs(t_new - t) < 1e-6) {
       t = t_new;
-      out.ok = fill_result(in, t, out, lock);
+      fill_result(in, t, out, lock);
+      out.ok = true;
       return out;
     }
     t = t_new;
   }
   // 迭代上限：线性收敛（|g′|≈0.05），5 次后残差 <1 ms，直接输出。
-  out.ok = fill_result(in, t, out, lock);
+  fill_result(in, t, out, lock);
+  out.ok = true;
   return out;
 }
 
