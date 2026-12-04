@@ -372,6 +372,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     rf_in.sigma_omega = target.rm_omega_sigma;
     rf_in.bullet_speed = bullet_speed;
     rf_in.latency = solve_in.latency;
+    rf_in.remaining_gimbal_lead = kExtraLeadTime;
     rf_in.rm_predict_ok = target.rm_predict_ok;
     // 云台反馈角是命令参考系（bearing + kYawFrameOffset、pitch + 安装
     // 仰角），转回世界口径（solve_slot 的 pitch_angle 口径）。
