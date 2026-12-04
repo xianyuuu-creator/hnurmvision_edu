@@ -220,6 +220,12 @@ class Controller {
       last_chosen_slot_ = selector_.slot();
       last_chosen_area_ = area;
     }
+    if (selector_.slot() < 0) {
+      phase_ = FirePhase::AIMING;
+      was_firing_ = false;
+      out.stop_reason = StopReason::IDENTITY;
+      return out;
+    }
 
     // ---- 3) 弹道解（锁定板，统一预测时刻）+ 面积选板 + 到达约束调度 ----
     double launch_delay = kFireLaunchDelay;
