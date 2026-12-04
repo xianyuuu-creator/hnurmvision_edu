@@ -30,9 +30,6 @@ using armor_plate::object_points;
 constexpr double kMaxDt = 0.5;               // s，超过就认为跟踪断掉
 constexpr double kLostTimeout = 0.2;         // s，无观测超过它彻底重置
 constexpr double kReprojectionLimit = 2.5;   // px，坏 PnP 会到 3.5px
-// IPPE 候选解板法线世界 z 分量上限（E030 任务三）：板竖直、法线近水平，
-// 镜像候选解常伴随明显倾斜，超限即判无效。
-constexpr double kPnPMaxNormalTiltZ = 0.6;   // ≈ sin(36°)
 constexpr double kMaxTargetRange = 15.0;     // m，明显跑飞的结果直接丢弃
 constexpr double kAssociationGate = 0.15;    // m，欧氏粗门控，防换板/坏观测
 // CA 两帧初始化的速度物理上界（训练靶峰值 0.79 m/s × 1.5），用于拒绝
@@ -128,140 +125,51 @@ struct Observation {
 };
 
 // PnP + 相机 -> 云台 -> 模型 -> map -> 世界系。返回 nullopt 表示这块板不可用。
-// IPPE 候选解的板法线世界朝向（E030 任务三）：验证旋转矩阵有效（行列
-// 式≈1）且板法线符合项目约定（板竖直：法线近水平，|n_world.z| 受限），
-// 返回指向相机一侧的法线世界水平朝向角。
-bool candidate_world_yaw(const cv::Vec3d& rvec, const cv::Vec3d& tvec,
-                         const Eigen::Quaterniond& q,
-                         const CameraCalibration& calibration, double* yaw) {
-  cv::Mat rotation;
-  cv::Rodrigues(cv::Mat(rvec), rotation);
-  if (rotation.empty() || rotation.rows != 3 || rotation.cols != 3)
-    return false;
-  double det = 0.0;
-  for (int c = 0; c < 3; ++c) {
-    det += rotation.at<double>(0, c) *
-           (rotation.at<double>(1, (c + 1) % 3) *
-                rotation.at<double>(2, (c + 2) % 3) -
-            rotation.at<double>(1, (c + 2) % 3) *
-                rotation.at<double>(2, (c + 1) % 3));
-  }
-  if (!std::isfinite(det) || std::abs(det - 1.0) > 1e-3) return false;
-  const Eigen::Vector3d p_cam(tvec[0], tvec[1], tvec[2]);
-  Eigen::Vector3d normal_camera(rotation.at<double>(0, 2),
-                                rotation.at<double>(1, 2),
-                                rotation.at<double>(2, 2));
-  if (!normal_camera.allFinite()) return false;
-  if (normal_camera.dot(-p_cam) < 0.0) normal_camera = -normal_camera;
-  const Eigen::Vector3d normal_world =
-      map_to_world() *
-      (q * (gimbal_to_model() *
-            (calibration.camera_to_gimbal * normal_camera)));
-  if (!normal_world.allFinite() ||
-      std::abs(normal_world.z()) > kPnPMaxNormalTiltZ) {
-    return false;  // 板竖直约定：法线必须近水平
-  }
-  *yaw = std::atan2(normal_world.y(), normal_world.x());
-  return true;
-}
-
 std::optional<Observation> observe_armor(const Armor& armor,
                                          const Eigen::Quaterniond& q,
-                                         const CameraCalibration& calibration,
-                                         double yaw_prior,
-                                         bool has_yaw_prior) {
+                                         const CameraCalibration& calibration) {
   const std::vector<cv::Point3f> object_points_v(object_points().begin(),
                                                  object_points().end());
   const std::vector<cv::Point2f> image_points(armor.corners.begin(),
                                               armor.corners.end());
 
-  // E030 任务三：IPPE 平面姿态多解——取两个候选解，逐个做有效性筛选
-  // （角点在相机前方 / 旋转矩阵有效 / 重投影误差 / 法线约定），再按
-  // 同一已关联目标的历史朝向选连续解；无历史时取重投影误差更小者；
-  // 两解均无效则拒绝本次姿态观测（不输出未经验证的 world_yaw）。
-  std::vector<cv::Mat> rvecs;
-  std::vector<cv::Mat> tvecs;
-  std::vector<double> reproj_errors;
-  const int n_solutions = cv::solvePnPGeneric(
-      object_points_v, image_points, calibration.matrix,
-      calibration.distortion, rvecs, tvecs, false, cv::SOLVEPNP_IPPE,
-      cv::noArray(), cv::noArray(), reproj_errors);
-
-  struct Candidate {
-    cv::Vec3d rvec;
-    cv::Vec3d tvec;
-    double reproj = 1e9;
-    double yaw = 0.0;
-    bool valid = false;
-  };
-  Candidate chosen;
-  double best_yaw_distance = 1e9;
-  double best_reproj = 1e9;
-  bool any_valid = false;
-  for (int s = 0; s < n_solutions; ++s) {
-    if (rvecs[s].empty() || tvecs[s].empty()) continue;
-    const cv::Vec3d rv(rvecs[s].at<double>(0), rvecs[s].at<double>(1),
-                       rvecs[s].at<double>(2));
-    const cv::Vec3d tv(tvecs[s].at<double>(0), tvecs[s].at<double>(1),
-                       tvecs[s].at<double>(2));
-    // 1) 板中心与四个角点必须都在相机前方。
-    if (!std::isfinite(tv[2]) || tv[2] <= 1e-3) continue;
-    cv::Mat rot;
-    cv::Rodrigues(cv::Mat(rv), rot);
-    if (rot.empty()) continue;
-    bool all_front = true;
-    for (const cv::Point3f& obj : object_points_v) {
-      const double z = rot.at<double>(2, 0) * obj.x +
-                       rot.at<double>(2, 1) * obj.y + tv[2];
-      if (!(z > 1e-3)) {
-        all_front = false;
-        break;
-      }
-    }
-    if (!all_front) continue;
-    // 2) 旋转矩阵有效 + 板法线约定（板竖直，法线近水平）。
-    double yaw = 0.0;
-    if (!candidate_world_yaw(rv, tv, q, calibration, &yaw)) continue;
-    // 3) 重投影误差。
-    std::vector<cv::Point2f> reprojected;
-    cv::projectPoints(object_points_v, cv::Mat(rv), cv::Mat(tv),
-                      calibration.matrix, calibration.distortion, reprojected);
-    if (reprojected.size() != image_points.size()) continue;
-    double sum_error = 0.0;
-    for (std::size_t i = 0; i < image_points.size(); ++i) {
-      sum_error += cv::norm(reprojected[i] - image_points[i]);
-    }
-    const double reproj = sum_error / static_cast<double>(image_points.size());
-    if (!std::isfinite(reproj) || reproj > kReprojectionLimit) continue;
-
-    // 4) 有效候选：同一目标历史存在 → 选法线朝向与历史最连续的；
-    //    否则选重投影误差更小者。
-    any_valid = true;
-    const double yaw_distance =
-        has_yaw_prior ? std::abs(wrap_pi(yaw - yaw_prior)) : 0.0;
-    const bool better =
-        has_yaw_prior
-            ? (yaw_distance < best_yaw_distance ||
-               (yaw_distance == best_yaw_distance && reproj < best_reproj))
-            : (reproj < best_reproj);
-    if (better) {
-      chosen = Candidate{rv, tv, reproj, yaw, true};
-      best_yaw_distance = yaw_distance;
-      best_reproj = reproj;
-    }
+  cv::Mat rvec;
+  cv::Mat tvec;
+  bool ok = cv::solvePnP(object_points_v, image_points, calibration.matrix,
+                         calibration.distortion, rvec, tvec, false,
+                         cv::SOLVEPNP_IPPE);
+  if (!ok || tvec.empty() || !std::isfinite(tvec.at<double>(2)) ||
+      tvec.at<double>(2) <= 0.0) {
+    ok = cv::solvePnP(object_points_v, image_points, calibration.matrix,
+                      calibration.distortion, rvec, tvec, false,
+                      cv::SOLVEPNP_ITERATIVE);
   }
-  if (!any_valid || !chosen.valid) return std::nullopt;
+  if (!ok || tvec.empty()) return std::nullopt;
 
-  const cv::Vec3d& rvec = chosen.rvec;
-  const cv::Vec3d& tvec = chosen.tvec;
-  const double reprojection_error = chosen.reproj;
-
-  const Eigen::Vector3d p_cam(tvec[0], tvec[1], tvec[2]);
+  const Eigen::Vector3d p_cam(tvec.at<double>(0), tvec.at<double>(1),
+                              tvec.at<double>(2));
   if (!p_cam.allFinite()) return std::nullopt;
 
+  // 重投影误差：把四个物体点投回图像，和检测角点比较。平面 PnP 必须检查它。
+  std::vector<cv::Point2f> reprojected;
+  cv::projectPoints(object_points_v, rvec, tvec, calibration.matrix,
+                    calibration.distortion, reprojected);
+  if (reprojected.size() != image_points.size()) return std::nullopt;
+  double sum_error = 0.0;
+  for (std::size_t i = 0; i < image_points.size(); ++i) {
+    sum_error += cv::norm(reprojected[i] - image_points[i]);
+  }
+  const double reprojection_error =
+      sum_error / static_cast<double>(image_points.size());
+  if (!std::isfinite(reprojection_error) ||
+      reprojection_error > kReprojectionLimit) {
+    return std::nullopt;
+  }
+
   Observation observation;
-  observation.rvec = rvec;
-  observation.tvec = tvec;
+  observation.rvec = cv::Vec3d(rvec.at<double>(0), rvec.at<double>(1),
+                               rvec.at<double>(2));
+  observation.tvec = cv::Vec3d(p_cam.x(), p_cam.y(), p_cam.z());
   observation.corners = armor.corners;
   observation.reprojection_error = reprojection_error;
   observation.area = polygon_area(armor.corners);
@@ -280,13 +188,23 @@ std::optional<Observation> observe_armor(const Armor& armor,
   const double range = observation.p_world.norm();
   if (range < 0.3 || range > kMaxTargetRange) return std::nullopt;
 
-  observation.world_yaw = chosen.yaw;
+  // 板外法线的水平朝向角（世界系）；可见板的外法线指向相机一侧，否则取反。
+  cv::Mat rotation;
+  cv::Rodrigues(rvec, rotation);
+  Eigen::Vector3d normal_camera(rotation.at<double>(0, 2),
+                                rotation.at<double>(1, 2),
+                                rotation.at<double>(2, 2));
+  if (normal_camera.dot(-p_cam) < 0.0) normal_camera = -normal_camera;
+  const Eigen::Vector3d normal_gimbal =
+      calibration.camera_to_gimbal * normal_camera;
+  const Eigen::Vector3d normal_model = gimbal_to_model() * normal_gimbal;
+  const Eigen::Vector3d normal_map = q * normal_model;
+  const Eigen::Vector3d normal_world = map_to_world() * normal_map;
+  observation.world_yaw = std::atan2(normal_world.y(), normal_world.x());
 
   // 4 角点世界坐标（与板中心同一变换链，PnP 位姿下的板几何观测），
   // 供整车模型安装几何估计（检测只校正模型参数，不替换预测几何）。
   {
-    cv::Mat rotation;
-    cv::Rodrigues(cv::Mat(rvec), rotation);
     Eigen::Matrix3d rot_cam;
     for (int r = 0; r < 3; ++r)
       for (int c = 0; c < 3; ++c) rot_cam(r, c) = rotation.at<double>(r, c);
@@ -856,9 +774,6 @@ std::optional<Target> hold_target(TrackingState& state, TimePoint timestamp) {
   target.position = state.x.head<3>();
   target.velocity = state.x.segment<3>(3);
   target.acceleration = state.x.segment<3>(6);
-  // CA 帧透传 RM 自身角速度/有效性（E030：第五讲判别"旋转中但 RM 失效"）。
-  target.omega = state.rotation.valid() ? state.rotation.omega() : 0.0;
-  target.rm_valid = state.rotation.valid();
   return target;
 }
 
@@ -970,11 +885,8 @@ std::optional<Target> lesson04_tracking(
   //    尚未建立历史时不带先验，按重投影误差选择）。
   std::vector<Observation> observations;
   observations.reserve(armors.size());
-  const bool has_yaw_history = state.initialized && state.has_last_seen;
   for (const Armor& armor : armors) {
-    if (auto observation =
-            observe_armor(armor, q, calibration, state.last_plate_yaw,
-                          has_yaw_history)) {
+    if (auto observation = observe_armor(armor, q, calibration)) {
       observations.push_back(*observation);
     }
   }
@@ -1236,10 +1148,7 @@ std::optional<Target> lesson04_tracking(
   target.position = state.x.head<3>();
   target.velocity = state.x.segment<3>(3);
   target.acceleration = state.x.segment<3>(6);
-  // CA 帧透传 RM 自身角速度/有效性（供第五讲判别"旋转中但 RM 失效"，
-  // 静止/平移目标 RM 未收敛时恒为 0/false，不影响 CA 路径）。
-  target.omega = state.rotation.valid() ? state.rotation.omega() : 0.0;
-  target.rm_valid = state.rotation.valid();
+  target.omega = 0.0;  // 平移 EKF 不估计旋转角速度（模型切换只读 RM omega）
   target.fresh_observation = true;  // 仅 EKF 真正接受后
 
   // 4.5 RM 分支接管输出（预测框换用整车预测）；CA 分支保持 CA 输出。
