@@ -332,7 +332,9 @@ class Controller {
         const Eigen::Vector3d ray = corner - in.muzzle;
         const double corner_yaw = std::atan2(ray.y(), ray.x());
         const double corner_pitch =
-            std::atan2(ray.z(), std::hypot(ray.x(), ray.y()));
+            std::atan2(ray.z() + 0.5 * hit_solver::kGravity *
+                                      out.solve.t_flight * out.solve.t_flight,
+                       std::hypot(ray.x(), ray.y()));
         const double dy = plate_value::wrap_pi(corner_yaw - aim_yaw);
         const double dp = corner_pitch - aim_pitch;
         yaw_min = std::min(yaw_min, dy);
