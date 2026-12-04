@@ -319,10 +319,39 @@ class Controller {
     const double yaw_err =
         std::abs(plate_value::wrap_pi(aim_yaw - in.gimbal_bearing_rad));
     const double pitch_err = std::abs(aim_pitch - in.gimbal_pitch_rad);
+
+    // 对准门按锁定板真实四角点计算：固定角度阈值对远距离小装甲板过宽，
+    // 会在云台仍偏离板面时提前开火。取板四角相对板心瞄准角的内接半角，
+    // 再留 30% 边缘余量；安装倾角/梯形/高度差均由同一套几何体现。
+    double yaw_min = 1e9, yaw_max = -1e9;
+    double pitch_min = 1e9, pitch_max = -1e9;
+    if (out.solve.ok) {
+      const hit_solver::PlatePose pose =
+          hit_solver::plate_pose(hs, out.solve.lead_time, target_slot);
+      for (const Eigen::Vector3d& corner : pose.corners) {
+        const Eigen::Vector3d ray = corner - in.muzzle;
+        const double corner_yaw = std::atan2(ray.y(), ray.x());
+        const double corner_pitch =
+            std::atan2(ray.z(), std::hypot(ray.x(), ray.y()));
+        const double dy = plate_value::wrap_pi(corner_yaw - aim_yaw);
+        const double dp = corner_pitch - aim_pitch;
+        yaw_min = std::min(yaw_min, dy);
+        yaw_max = std::max(yaw_max, dy);
+        pitch_min = std::min(pitch_min, dp);
+        pitch_max = std::max(pitch_max, dp);
+      }
+    }
+    const double yaw_halfspan = std::max(0.0, std::min(-yaw_min, yaw_max));
+    const double pitch_halfspan =
+        std::max(0.0, std::min(-pitch_min, pitch_max));
+    const double yaw_geometry_tol =
+        std::clamp(0.70 * yaw_halfspan, 0.003, kFireGimbalYawTol);
+    const double pitch_geometry_tol =
+        std::clamp(0.70 * pitch_halfspan, 0.003, kFireGimbalPitchTol);
     const double yaw_tol =
-        keep ? kFireGimbalYawTol * kFireKeepRatio : kFireGimbalYawTol;
+        keep ? yaw_geometry_tol * kFireKeepRatio : yaw_geometry_tol;
     const double pitch_tol =
-        keep ? kFireGimbalPitchTol * kFireKeepRatio : kFireGimbalPitchTol;
+        keep ? pitch_geometry_tol * kFireKeepRatio : pitch_geometry_tol;
     const double sigma_tol =
         keep ? kMaxFireAimSigma * kFireKeepRatio : kMaxFireAimSigma;
     const double rate_tol = keep ? kMaxGimbalResidualRate * kFireKeepRatio
