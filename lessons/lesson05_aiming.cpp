@@ -333,12 +333,16 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
       if (solved.ok) aim_rm = solved.aim_point;
     }
   }
-  // RM 是独立整车相位模型；vehicle_mode 已由 RM 角速度迟滞与
-  // predict_ok 决定。RM 模式直接使用统一相位弹道解，避免把当前正对板
-  // 的 CA 零速度快照当作中间预测，再在接管完成时跳到未来命中点。
+  // RM 接管采用连续健康证据与迟滞，避免 predict_ok 单帧波动时
+  // 反复切换模型并重置旋转选板/射击状态机。
+  static takeover::Blender blender;
+  // CA 当前板快照与 RM 未来物理板命中点语义不同，不用两者距离判定 RM 健康。
+  const double lambda = blender.update(
+      dt_frame, target.rm_valid, target.rm_predict_ok, target.center,
+      target.omega, target.rm_residual, 0.0, target.fresh_observation);
   static bool rm_engaged = false;
-  rm_engaged = vehicle_mode && target.rm_valid && target.rm_predict_ok;
-  const double lambda = rm_engaged ? 1.0 : 0.0;
+  rm_engaged = vehicle_mode &&
+               ((rm_engaged && lambda >= 0.3) || (!rm_engaged && lambda >= 0.7));
 
   if (rm_engaged && !prev_rm_engaged) {
     rf_ctrl.reset();
