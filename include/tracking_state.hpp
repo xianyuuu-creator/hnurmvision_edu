@@ -1,5 +1,6 @@
 #pragma once
 
+#include "armor_plate.hpp"
 #include "model_selector.hpp"
 #include "plate_geometry.hpp"
 #include "rotation_model.hpp"
@@ -18,20 +19,29 @@ namespace training {
 // 第四讲的跨帧状态。
 //
 // 两个互相独立、互不写入的预测模型：
-//   1. CA 单板卡尔曼滤波：状态 x = [位置(3), 速度(3), 加速度(3)]，
-//      负责静止/平移目标（两帧初始化、丢失判定、马氏关联门控）。
+//   1. CA 平移 EKF（E029 修正）：状态 x = [位置(3), 速度(3), 加速度(3)]，
+//      共 9 维，世界系（x 前、y 左、z 上）。静止/平移共用这一套滤波器
+//      （无独立静止模型），**不估计旋转角度/角速度**。过程模型 = CA；
+//      观测 = 检测器原始图像四角（去畸变后）——矩形模型 + 当前帧
+//      PnP 朝向（外部姿态输入，非滤波状态）+ 相机内参 + 位姿变换链的
+//      透视投影非线性观测方程 + 位置雅可比（真正的 EKF）。
 //   2. RM 整车统一相位模型（rotation::Model）：圆心/半径/统一相位/ω/α
 //      联合估计，负责旋转目标（槽位关联在模型内部）。
-// 模型选择器（model_selector::Selector）按整车 |ω| + 迟滞决定输出走
-// 哪个分支；接管平滑由第五讲的 takeover::Blender（λ 迟滞）承担。
+// 模型选择器（model_selector::Selector）只依据 RM 自身角速度
+//  （rotation::Model::omega()）+ 迟滞决定输出走哪个分支；EKF 不参与
+//  旋转角度/角速度/旋转位置预测。接管平滑由第五讲的 takeover::Blender
+//  （λ 迟滞）承担。
 // 其余为可视化状态（250 ms 预测框、预测误差、PnP 位姿轴）。
 
 struct TrackingState {
-  // Kalman 状态：[px, py, pz, vx, vy, vz, ax, ay, az]^T，世界系（x 前、y 左、z 上）。
+  // 平移 EKF 状态：[px, py, pz, vx, vy, vz, ax, ay, az]^T，世界系。
   using StateVector = Eigen::Matrix<double, 9, 1>;
   using StateCovariance = Eigen::Matrix<double, 9, 9>;
+  static constexpr int kPos = 0;  // 位置（3）
+  static constexpr int kVel = 3;  // 速度（3）
+  static constexpr int kAcc = 6;  // 加速度（3）
 
-  // --- 卡尔曼滤波 ---
+  // --- 平移 EKF ---
   bool initialized = false;
   TimePoint last_update{};  // 上一次测量更新的图像时刻
   StateVector x = StateVector::Zero();
@@ -45,6 +55,20 @@ struct TrackingState {
   // --- 丢失判定 ---
   bool has_last_seen = false;
   TimePoint last_seen{};
+
+  // 最近一次被接受观测的板外法线世界朝向（rad）——平移 EKF 不估计
+  // 旋转；预测框/观测模型的板朝向由检测/PnP 外部提供，漏检 hold 期间
+  // 沿用该值。
+  double last_plate_yaw = 0.0;
+
+  // --- RM -> CA 切换继承（E029：位置/速度/时间继承，无旋转状态）---
+  // 上一帧 RM 输出快照，退出旋转模式时用它播种 EKF（预测框不跳变）。
+  // RM 自身永不从 EKF 重建/播种（RM 保持独立连续运行）。
+  bool rm_last_has = false;
+  Eigen::Vector3d rm_last_position = Eigen::Vector3d::Zero();
+  Eigen::Vector3d rm_last_velocity = Eigen::Vector3d::Zero();  // ω×(p−C)
+  // 上一帧模型选择器输出（检测 RM→CA 沿）。
+  bool rm_mode_prev = false;
 
   // --- 整车统一相位模型（旋转靶 RM）；独立于单板 CA，不随 reset() 清空 ---
   rotation::Model rotation;

@@ -12,6 +12,7 @@
 // 原点系，aim_point = 板位置 − muzzle（枪口偏移只处理一次）。
 // 收敛：|g′| ≈ (r·ω + |vc|)/v₀ ≪ 1，3~5 次迭代残差 <0.1 ms。
 //
+#include "armor_plate.hpp"
 #include "plate_geometry.hpp"
 #include "types.hpp"
 
@@ -66,10 +67,11 @@ struct Input {
   double sigma_radius = 0.0;                                 // m
   double sigma_theta = 0.0;                                  // rad，σ_θ（参考时刻）
   double sigma_omega = 0.0;                                  // rad/s
-  // 板面有效区域（标准小装甲 140×60 mm 的一半；仅 geom.has[slot]=false
-  // 的默认矩形先验使用）。
-  double plate_half_width = 0.070;
-  double plate_half_height = 0.030;
+  // 板面有效区域（默认矩形先验 = 统一矩形模型 armor_plate，E028 任务二：
+  // 真实装甲板为矩形，各路径共用同一套物理尺寸；仅 geom.has[slot]=false
+  // 时使用）。
+  double plate_half_width = armor_plate::kWidth * 0.5;   // 0.070 m
+  double plate_half_height = armor_plate::kHeight * 0.5;  // 0.030 m
   // 每块物理板的高度偏移（m，相对圆拟合中心 z；板位置/弹道交点/命中
   // 区域检查共用同一套三维几何）。默认全 0 = 各板共用中心高度。
   double plate_z_offset[8] = {};

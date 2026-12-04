@@ -1,3 +1,4 @@
+#include "armor_plate.hpp"
 #include "hit_solver.hpp"
 #include "lessons.hpp"
 
@@ -18,11 +19,13 @@
 namespace training {
 namespace {
 
-// 装甲板四角在现实中的尺寸（m）。标准小装甲标称 135x55 mm；但第三讲输出的
-// 四边形取的是两条灯条的外侧长边，仿真器实际几何测得约 140x60 mm。
-// 用 140x60 时重投影误差约 0.05 px，且与 TF 真值的距离一致。
-constexpr double kArmorWidth = 0.140;
-constexpr double kArmorHeight = 0.060;
+// 装甲板统一矩形模型：物理尺寸/物体局部四角/世界系摆放定义在
+// include/armor_plate.hpp（E028 任务二），本文件与 hit_solver 默认先验
+// 共用同一套定义，不再本地内联一份。
+using armor_plate::corners_world;
+using armor_plate::kHeight;
+using armor_plate::kWidth;
+using armor_plate::object_points;
 
 constexpr double kMaxDt = 0.5;               // s，超过就认为跟踪断掉
 constexpr double kLostTimeout = 0.2;         // s，无观测超过它彻底重置
@@ -34,12 +37,27 @@ constexpr double kAssociationGate = 0.15;    // m，欧氏粗门控，防换板/
 constexpr double kCaInitMaxSpeed = 1.2;      // m/s
 constexpr double kMahalanobisGate = 11.34;   // 3 自由度卡方 99%，硬门控
 
-// 卡尔曼参数。CA 模型：过程噪声由“加加速度”刻画，R 由 PnP 位置噪声刻画。
-constexpr double kProcessJerkVariance = 0.2;           // m^2/s^5
-constexpr double kMeasurementVariance = 0.008 * 0.008; // m^2，PnP 位置噪声约 2~8 mm
+// ---- 平移 EKF 参数（E029：纯平移 9 维，不估计旋转）----
+// 状态 x = [p(3), v(3), a(3)]（世界系）。过程模型 = CA；观测 = 检测器
+// 原始图像四角（去畸变归一化坐标），矩形模型 + **当前帧 PnP 朝向**
+// （外部姿态输入，非滤波状态）+ 相机内参 + 位姿变换链的透视投影
+// （非线性），位置雅可比 + Joseph 形式协方差更新。
+constexpr double kProcessJerkVariance = 0.05;          // m^2/s^5，位置链"加加速度"噪声
+constexpr double kEkfPixelNoise = 1.0;                 // px，角点测量噪声标准差（E029：按实际检测噪声口径）
+constexpr double kEkfCornerGate = 20.09;               // chi2(8, 0.99)，角点创新硬门控
 constexpr double kInitialPositionVariance = 0.10 * 0.10;  // m^2
 constexpr double kInitialVelocityVariance = 1.0 * 1.0;    // (m/s)^2
 constexpr double kInitialAccelerationVariance = 3.0 * 3.0;  // (m/s^2)^2
+// 关联门控的观测位置噪声（PnP 位置噪声约 2~8 mm，旧 kMeasurementVariance
+// 口径；EKF 观测为角点，此常量只用于关联/粗门控）。
+constexpr double kAssociationPositionVariance = 0.008 * 0.008;  // m^2
+// 两帧差分初始化速度的协方差：v0 = (p1−p0)/dt，差分把两次 PnP 位置噪声
+// 放大为 σ_v0² = 2·σ_p²/dt²（σ_p 取关联门控口径 8 mm）——不把差分结果
+// 当成无误差真值（E029 第 8 条），并夹到合理区间。
+constexpr double kInitDiffPositionVariance = 0.008 * 0.008;  // m^2，σ_p²
+// RM→CA 切换播种协方差（继承 RM 估计，略放宽）。
+constexpr double kSeedPositionVariance = 0.05 * 0.05;   // m^2
+constexpr double kSeedVelocityVariance = 0.5 * 0.5;     // (m/s)^2
 
 // --- 旋转靶（RM：整车统一相位模型）参数 ---
 // 板到车心的水平半径由 rotation::Model 的圆拟合估计（首轮以 0.21 m
@@ -71,19 +89,11 @@ const Eigen::Matrix3d& map_to_world() {
   return matrix;
 }
 
-const std::vector<cv::Point3f>& armor_object_points() {
-  static const std::vector<cv::Point3f> points = {
-      {-kArmorWidth / 2.0f, -kArmorHeight / 2.0f, 0.0f},  // 左上
-      {kArmorWidth / 2.0f, -kArmorHeight / 2.0f, 0.0f},   // 右上
-      {kArmorWidth / 2.0f, kArmorHeight / 2.0f, 0.0f},    // 右下
-      {-kArmorWidth / 2.0f, kArmorHeight / 2.0f, 0.0f},   // 左下
-  };
-  return points;
-}
-
 double seconds_between(TimePoint newer, TimePoint older) {
   return std::chrono::duration<double>(newer - older).count();
 }
+
+double wrap_pi(double angle) { return std::remainder(angle, 2.0 * kPi); }
 
 Eigen::Vector3d to_eigen(const cv::Vec3d& value) {
   return Eigen::Vector3d(value[0], value[1], value[2]);
@@ -118,18 +128,19 @@ struct Observation {
 std::optional<Observation> observe_armor(const Armor& armor,
                                          const Eigen::Quaterniond& q,
                                          const CameraCalibration& calibration) {
-  const std::vector<cv::Point3f>& object_points = armor_object_points();
+  const std::vector<cv::Point3f> object_points_v(object_points().begin(),
+                                                 object_points().end());
   const std::vector<cv::Point2f> image_points(armor.corners.begin(),
                                               armor.corners.end());
 
   cv::Mat rvec;
   cv::Mat tvec;
-  bool ok = cv::solvePnP(object_points, image_points, calibration.matrix,
+  bool ok = cv::solvePnP(object_points_v, image_points, calibration.matrix,
                          calibration.distortion, rvec, tvec, false,
                          cv::SOLVEPNP_IPPE);
   if (!ok || tvec.empty() || !std::isfinite(tvec.at<double>(2)) ||
       tvec.at<double>(2) <= 0.0) {
-    ok = cv::solvePnP(object_points, image_points, calibration.matrix,
+    ok = cv::solvePnP(object_points_v, image_points, calibration.matrix,
                       calibration.distortion, rvec, tvec, false,
                       cv::SOLVEPNP_ITERATIVE);
   }
@@ -141,7 +152,7 @@ std::optional<Observation> observe_armor(const Armor& armor,
 
   // 重投影误差：把四个物体点投回图像，和检测角点比较。平面 PnP 必须检查它。
   std::vector<cv::Point2f> reprojected;
-  cv::projectPoints(object_points, rvec, tvec, calibration.matrix,
+  cv::projectPoints(object_points_v, rvec, tvec, calibration.matrix,
                     calibration.distortion, reprojected);
   if (reprojected.size() != image_points.size()) return std::nullopt;
   double sum_error = 0.0;
@@ -203,8 +214,8 @@ std::optional<Observation> observe_armor(const Armor& armor,
           calibration.camera_to_gimbal_translation;
       return map_to_world() * (q * (gimbal_to_model() * p_g));
     };
-    for (std::size_t i = 0; i < armor_object_points().size() && i < 4; ++i) {
-      const cv::Point3f& obj = armor_object_points()[i];
+    for (std::size_t i = 0; i < object_points().size() && i < 4; ++i) {
+      const cv::Point3f& obj = object_points()[i];
       const Eigen::Vector3d p_obj(obj.x, obj.y, obj.z);
       observation.corners_world[i] =
           to_world(rot_cam * p_obj + to_eigen(observation.tvec));
@@ -262,17 +273,30 @@ std::array<cv::Point2f, 4> project_pose_axes(
   return axes;
 }
 
-Eigen::Matrix<double, 9, 9> transition_matrix(double dt) {
-  Eigen::Matrix<double, 9, 9> f = Eigen::Matrix<double, 9, 9>::Identity();
+// ---------------- 平移 EKF（E028 任务一）----------------
+// 状态 x = [p(3), v(3), a(3), ψ, ψ̇]（世界系，索引见 TrackingState）。
+// 过程模型：CA（位置/速度/加速度），纯平移，不估计旋转（E029）。
+// 观测模型：z = 检测器原始图像四角经 cv::undistortPoints 的归一化坐标
+// （8 维）——h(x) 把矩形模型四角按 EKF 预测位置 + **当前帧 PnP 朝向**
+// （外部姿态输入）经 世界→相机 位姿变换链做透视投影（归一化坐标），
+// 对状态非线性（透视除法），位置雅可比逐角点组装；协方差用 Joseph
+// 形式保证数值对称稳定。R 按坐标轴分别用 fx/fy 把像素噪声换算到归一
+// 化像平面：R_x=(σpx/fx)²、R_y=(σpx/fy)²。
+
+using StateVector = TrackingState::StateVector;
+using StateCovariance = TrackingState::StateCovariance;
+
+StateCovariance transition_matrix(double dt) {
+  StateCovariance f = StateCovariance::Identity();
   const Eigen::Matrix3d i = Eigen::Matrix3d::Identity();
-  f.block<3, 3>(0, 3) = dt * i;
-  f.block<3, 3>(0, 6) = 0.5 * dt * dt * i;
-  f.block<3, 3>(3, 6) = dt * i;
+  f.block<3, 3>(TrackingState::kPos, TrackingState::kVel) = dt * i;
+  f.block<3, 3>(TrackingState::kPos, TrackingState::kAcc) = 0.5 * dt * dt * i;
+  f.block<3, 3>(TrackingState::kVel, TrackingState::kAcc) = dt * i;
   return f;
 }
 
-Eigen::Matrix<double, 9, 9> process_noise(double dt) {
-  Eigen::Matrix<double, 9, 9> q = Eigen::Matrix<double, 9, 9>::Zero();
+StateCovariance process_noise(double dt) {
+  StateCovariance q = StateCovariance::Zero();
   const Eigen::Matrix3d i = Eigen::Matrix3d::Identity();
   const double dt2 = dt * dt;
   const double dt3 = dt2 * dt;
@@ -290,47 +314,164 @@ Eigen::Matrix<double, 9, 9> process_noise(double dt) {
   return q;
 }
 
-void kalman_predict(TrackingState& state, double dt) {
-  const Eigen::Matrix<double, 9, 9> f = transition_matrix(dt);
+void ekf_predict(TrackingState& state, double dt) {
+  const StateCovariance f = transition_matrix(dt);
   state.x = f * state.x;
   state.P = f * state.P * f.transpose() + process_noise(dt);
+  state.P = 0.5 * (state.P + state.P.transpose());
 }
 
-void kalman_update(TrackingState& state, const Eigen::Vector3d& position) {
-  Eigen::Matrix<double, 3, 9> h = Eigen::Matrix<double, 3, 9>::Zero();
-  h.block<3, 3>(0, 0).setIdentity();
+// 检测器角点 → 去畸变归一化坐标（与观测模型 h(x) 同一口径；无畸变时
+// 等价于 (u−cx)/fx, (v−cy)/fy）。
+bool undistort_corners(const std::array<cv::Point2f, 4>& corners,
+                       const CameraCalibration& calibration,
+                       std::array<cv::Point2f, 4>& out) {
+  std::vector<cv::Point2f> src(corners.begin(), corners.end());
+  std::vector<cv::Point2f> dst;
+  cv::undistortPoints(src, dst, calibration.matrix, calibration.distortion);
+  if (dst.size() != 4) return false;
+  for (std::size_t i = 0; i < 4; ++i) {
+    if (!std::isfinite(dst[i].x) || !std::isfinite(dst[i].y)) return false;
+    out[i] = dst[i];
+  }
+  return true;
+}
 
-  const Eigen::Matrix3d r =
-      kMeasurementVariance * Eigen::Matrix3d::Identity();
-  const Eigen::Matrix3d s = h * state.P * h.transpose() + r;
-  const Eigen::Matrix<double, 9, 3> k =
-      state.P * h.transpose() * s.inverse();
+// 观测模型 h(x)：把 EKF 预测位置 + 当前帧 PnP 朝向（外部姿态输入）下的
+// 矩形四角经 世界→相机 变换链投影到归一化像平面（8 维）。q/calibration/
+// plate_yaw 为本帧已知量（板朝向由检测/PnP 提供，不在滤波状态内）。
+// 相机链仿射部分 A·p_w + b 与 world_to_camera 完全一致（含 imu_q 姿态：
+// 世界→map→model(q)→云台→相机）。雅可比只含位置块（8×9）。
+void ekf_observation_model(const StateVector& x, double plate_yaw,
+                           const Eigen::Quaterniond& q,
+                           const CameraCalibration& calibration,
+                           Eigen::Matrix<double, 8, 1>& h,
+                           Eigen::Matrix<double, 8, 9>& jacobian) {
+  const Eigen::Matrix3d a =
+      calibration.camera_to_gimbal.transpose() *
+      gimbal_to_model().transpose() * q.conjugate().toRotationMatrix() *
+      map_to_world().transpose();
+  const Eigen::Vector3d b =
+      -calibration.camera_to_gimbal.transpose() *
+      calibration.camera_to_gimbal_translation;
+  const Eigen::Vector3d p_world = x.head<3>();
+  const auto cw = corners_world(p_world, plate_yaw);
+  h.setZero();
+  jacobian.setZero();
+  for (std::size_t i = 0; i < 4; ++i) {
+    const Eigen::Vector3d p_cam = a * cw[i] + b;
+    const double z = p_cam.z();
+    if (!(z > 1e-6)) {
+      h.setZero();
+      jacobian.setZero();
+      return;  // 角点在相机后方：观测不可用（调用方据此跳过更新）
+    }
+    const double inv_z = 1.0 / z;
+    h(2 * i) = p_cam.x() * inv_z;
+    h(2 * i + 1) = p_cam.y() * inv_z;
+    // ∂(x/z, y/z)/∂p_cam；∂p_cam/∂p_world = A。
+    Eigen::Matrix<double, 2, 3> dh_dcam;
+    dh_dcam << inv_z, 0.0, -p_cam.x() * inv_z * inv_z, 0.0, inv_z,
+        -p_cam.y() * inv_z * inv_z;
+    jacobian.block<2, 3>(2 * i, TrackingState::kPos) = dh_dcam * a;
+  }
+}
 
-  const Eigen::Vector3d innovation = position - h * state.x;
+// EKF 测量更新（Joseph 形式 + 角点创新硬门控）。返回 false 表示本帧角点
+// 创新超门（不更新、保留预测状态；丢失判定仍由关联/超时负责）。
+bool ekf_update(TrackingState& state,
+                const std::array<cv::Point2f, 4>& undistorted_corners,
+                double plate_yaw, const Eigen::Quaterniond& q,
+                const CameraCalibration& calibration) {
+  const double fx = calibration.matrix.at<double>(0, 0);
+  const double fy = calibration.matrix.at<double>(1, 1);
+  if (!(fx > 1e-6) || !(fy > 1e-6)) return false;
+  Eigen::Matrix<double, 8, 1> z;
+  for (std::size_t i = 0; i < 4; ++i) {
+    z(2 * i) = undistorted_corners[i].x;
+    z(2 * i + 1) = undistorted_corners[i].y;
+  }
+  Eigen::Matrix<double, 8, 1> h;
+  Eigen::Matrix<double, 8, 9> jacobian;
+  ekf_observation_model(state.x, plate_yaw, q, calibration, h, jacobian);
+  if (!h.allFinite() || !jacobian.allFinite() || h.squaredNorm() <= 0.0)
+    return false;
+
+  // R：像素噪声按坐标轴分别换算（E029 第 6 条）：R_x=(σpx/fx)²、
+  // R_y=(σpx/fy)²，按四个角点构造八维对角。
+  const double r_x = (kEkfPixelNoise / fx) * (kEkfPixelNoise / fx);
+  const double r_y = (kEkfPixelNoise / fy) * (kEkfPixelNoise / fy);
+  Eigen::Matrix<double, 8, 8> r = Eigen::Matrix<double, 8, 8>::Zero();
+  for (std::size_t i = 0; i < 4; ++i) {
+    r(2 * i, 2 * i) = r_x;
+    r(2 * i + 1, 2 * i + 1) = r_y;
+  }
+  const Eigen::Matrix<double, 8, 8> s = jacobian * state.P * jacobian.transpose() + r;
+  const Eigen::Matrix<double, 8, 8> s_inv = s.inverse();
+  if (!s_inv.allFinite()) return false;
+
+  const Eigen::Matrix<double, 8, 1> innovation = z - h;
+  const double d2 = innovation.transpose() * s_inv * innovation;
+  if (!std::isfinite(d2) || d2 > kEkfCornerGate) return false;  // 坏帧：跳过更新
+
+  const Eigen::Matrix<double, 9, 8> k =
+      state.P * jacobian.transpose() * s_inv;
   state.x += k * innovation;
-  state.P = (Eigen::Matrix<double, 9, 9>::Identity() - k * h) * state.P;
+  // Joseph 形式：保证对称半正定，抗数值漂移。
+  const Eigen::Matrix<double, 9, 9> i_kh =
+      Eigen::Matrix<double, 9, 9>::Identity() - k * jacobian;
+  state.P = i_kh * state.P * i_kh.transpose() + k * r * k.transpose();
+  state.P = 0.5 * (state.P + state.P.transpose());
+  return true;
 }
 
 void initialize_filter(TrackingState& state, const Eigen::Vector3d& position,
-                       const Eigen::Vector3d& velocity, TimePoint timestamp) {
+                       const Eigen::Vector3d& velocity, double init_dt,
+                       TimePoint timestamp) {
   state.initialized = true;
   state.x.head<3>() = position;
   state.x.segment<3>(3) = velocity;
   state.x.segment<3>(6).setZero();
   state.P.setZero();
-  state.P.topLeftCorner<3, 3>() =
+  state.P.block<3, 3>(TrackingState::kPos, TrackingState::kPos) =
       kInitialPositionVariance * Eigen::Matrix3d::Identity();
-  state.P.block<3, 3>(3, 3) =
-      kInitialVelocityVariance * Eigen::Matrix3d::Identity();
-  state.P.block<3, 3>(6, 6) =
+  // E029 第 8 条：两帧差分速度 v0=(p1−p0)/dt 的协方差 = 2·σ_p²/dt²
+  // （差分放大两次位置噪声），夹到 [kInitialVelocityVariance/100,
+  // kInitialVelocityVariance]——不把差分结果当成无误差真值。
+  const double p_v0 =
+      std::clamp(2.0 * kInitDiffPositionVariance / (init_dt * init_dt),
+                 0.01 * kInitialVelocityVariance, kInitialVelocityVariance);
+  state.P.block<3, 3>(TrackingState::kVel, TrackingState::kVel) =
+      p_v0 * Eigen::Matrix3d::Identity();
+  state.P.block<3, 3>(TrackingState::kAcc, TrackingState::kAcc) =
       kInitialAccelerationVariance * Eigen::Matrix3d::Identity();
   state.last_update = timestamp;
+}
+
+// RM→CA 切换继承（E029：位置/速度/时间继承，无旋转状态——平移 EKF 不
+// 估计旋转，RM 也永不从 EKF 重建/播种）。用上一帧 RM 输出快照播种 EKF，
+// 协方差按播种口径放宽；预测框从播种状态连续生成，不跳变。
+void seed_ekf_from_rm(TrackingState& state, TimePoint timestamp) {
+  state.x.setZero();
+  state.x.head<3>() = state.rm_last_position;
+  state.x.segment<3>(3) = state.rm_last_velocity;
+  state.P.setZero();
+  state.P.block<3, 3>(TrackingState::kPos, TrackingState::kPos) =
+      kSeedPositionVariance * Eigen::Matrix3d::Identity();
+  state.P.block<3, 3>(TrackingState::kVel, TrackingState::kVel) =
+      kSeedVelocityVariance * Eigen::Matrix3d::Identity();
+  state.P.block<3, 3>(TrackingState::kAcc, TrackingState::kAcc) =
+      kInitialAccelerationVariance * Eigen::Matrix3d::Identity();
+  state.initialized = true;
+  state.last_update = timestamp;
+  state.has_previous = false;
+  state.has_last_seen = true;
+  state.last_seen = timestamp;
 }
 
 // ---------------- 旋转靶（RM）几何工具 ----------------
 // 板 i 位置 p_i = c + r·u(theta + i·2π/N)（c/r/theta 由 rotation::Model
 // 估计）；换板只改变槽位，统一车辆相位连续。
-double wrap_pi(double angle) { return std::remainder(angle, 2.0 * kPi); }
 
 // RM 分支统一输出：整车状态全部由统一车辆相位模型给出（圆心/半径/相位/
 // ω/α/不确定度），无第二个车辆估计器。position 取当前最正对枪口的板的
@@ -548,12 +689,12 @@ std::optional<Observation> choose_observation(
   }
 
   // 已初始化：用预测协方差做马氏距离硬门控。
-  const Eigen::Matrix<double, 9, 9> f = transition_matrix(prediction_dt);
-  const Eigen::Matrix<double, 9, 9> p_pred =
+  const StateCovariance f = transition_matrix(prediction_dt);
+  const StateCovariance p_pred =
       f * state.P * f.transpose() + process_noise(prediction_dt);
   const Eigen::Matrix3d s =
-      p_pred.topLeftCorner<3, 3>() +
-      kMeasurementVariance * Eigen::Matrix3d::Identity();
+      p_pred.block<3, 3>(TrackingState::kPos, TrackingState::kPos) +
+      kAssociationPositionVariance * Eigen::Matrix3d::Identity();
   const Eigen::Matrix3d s_inv = s.inverse();
   if (!s_inv.allFinite()) return std::nullopt;
 
@@ -596,7 +737,7 @@ std::optional<Target> hold_target(TrackingState& state, TimePoint timestamp) {
   }
   const double dt =
       std::clamp(seconds_between(timestamp, state.last_update), 0.0, kMaxDt);
-  if (dt > 0.0) kalman_predict(state, dt);
+  if (dt > 0.0) ekf_predict(state, dt);
   state.last_update = timestamp;
   Target target;
   target.position = state.x.head<3>();
@@ -669,10 +810,17 @@ void print_rm_debug(const rotation::Model& rm, const TrackingState& state) {
 
 // 第四讲：位姿、坐标与基础跟踪（CA/RM 双模型预测框架）。
 //
-// CA：单板卡尔曼滤波（9 维），负责静止/平移目标的单板运动预测。
-// RM：整车统一相位模型（rotation::Model），负责旋转目标；两个模型
-// 独立维护状态、互不写入。模型选择器（|ω| + 迟滞）决定输出走哪个
-// 分支；丢失时的 hold 由所在分支各自承担（RM 外推 / CA 外推）。
+// CA：平移 EKF（9 维：位置/速度/加速度，世界系），静止/平移共用同一
+//     滤波器，不估计旋转角度/角速度；观测 = 检测器原始图像四角（去
+//     畸变），矩形模型 + 当前帧 PnP 朝向（外部姿态输入）+ 相机内参 +
+//     位姿链的透视投影非线性观测 + 位置雅可比。
+// RM：整车统一相位模型（rotation::Model），负责旋转目标（旋转预测
+//     100% 来自 RM，EKF 不参与）；两个模型独立维护状态、互不写入。
+// 模型选择器只依据 RM 自身角速度（rotation::Model::omega()）+ 迟滞
+// 决定输出走哪个分支；RM→CA 切换时用 RM 输出快照播种 EKF（位置/速度/
+// 时间继承，预测框不跳变），RM 永不从 EKF 重建/播种。
+// 丢失时的 hold 由所在分支各自承担（RM 外推 / EKF 有限外推，超
+// kLostTimeout 即重置，不允许无限延长预测有效期）。
 // 输入：armors（第三讲检测输出）、timestamp（图像时刻）、imu_q（图像
 // 时刻姿态四元数）、calibration、state（跨帧状态，原地更新）。
 // 输出：std::optional<Target>——position/velocity 为 IMU 稳定系中相对
@@ -763,23 +911,47 @@ std::optional<Target> lesson04_tracking(
     }
     state.rm_lifecycle = next_life;
   }
+  // ---- 模型切换（E029）：只依据 RM 统一相位模型自身角速度 ----
+  // 平移 EKF 不估计旋转角速度；模型选择器需要角速度时只读取
+  // rotation::Model::omega()。rm_ready（可做有界预测）仍是进入/保持 RM
+  // 的必要条件。|ω| 幅值判定 + 进入/退出不同阈值（kHighOmega/kLowOmega
+  // 迟滞）+ 连续确认逻辑全部沿用，EKF 不参与旋转判定。
   state.model_selector.update(state.rotation.omega(),
                               state.rotation.predict_ok(timestamp));
+  const bool rm_mode =
+      state.model_selector.mode() == training::model_selector::Mode::RM;
+  // RM→CA 切换继承：用上一帧 RM 输出快照播种 EKF（位置/切向速度/时间
+  // 继承，预测框连续不跳变；无旋转状态）。CA→RM 方向无需播种：旋转模型
+  // 全程并行运行、状态本就连续；输出连续由"最正对板"选取与第五讲
+  // Blender 承担。RM 永不从 EKF 重建/播种。
+  if (!rm_mode && state.rm_mode_prev && state.rm_last_has) {
+    seed_ekf_from_rm(state, timestamp);
+  }
+  state.rm_mode_prev = rm_mode;
 
   // CA/RM 两个独立预测分支：RM 模式才输出整车状态；CA 模式直接使用 CA
   // 输出，旋转模型不参与、不污染 CA 路径。瞄准层的接管平滑（λ 迟滞 +
   // 指令限速）由第五讲 takeover::Blender 承担。
-  const bool rm_mode =
-      state.model_selector.mode() == training::model_selector::Mode::RM;
   // RM 分支统一输出：整车状态唯一由旋转模型给出；position 为当前最正对
   // 枪口的板，保证 CA↔RM 切换时目标身份连续。
   const auto rm_target = [&](bool fresh) -> std::optional<Target> {
     return vehicle_target(state.rotation, state.plate_geom, timestamp, fresh);
   };
+  // RM 输出快照（RM→CA 切换继承用）：最正对板的位置/切向速度，每帧 RM
+  // 输出时刷新。平移 EKF 无旋转状态——不记录朝向/角速度（E029）。
+  const auto snapshot_rm = [&](const Target& vt) {
+    state.rm_last_has = true;
+    state.rm_last_position = vt.position;
+    // 切向速度：v = ω·ẑ×(p−C)。
+    const Eigen::Vector3d rel = vt.position - vt.center;
+    state.rm_last_velocity =
+        vt.omega * Eigen::Vector3d(-rel.y(), rel.x(), 0.0);
+  };
   if (observations.empty()) {
     mark_missed(state, timestamp);
     if (rm_mode) {
       if (auto vt = rm_target(false)) {
+        snapshot_rm(*vt);
         // 无观测帧：整车状态外推 hold，三板并行预测照常更新。
         draw_vehicle_prediction(state, *vt, q, calibration);
         return vt;  // 无观测帧：RM 外推 hold
@@ -800,6 +972,7 @@ std::optional<Target> lesson04_tracking(
     mark_missed(state, timestamp);
     if (rm_mode) {
       if (auto vt = rm_target(true)) {
+        snapshot_rm(*vt);
         draw_vehicle_prediction(state, *vt, q, calibration);
         return vt;  // 有新观测但 CA 门控拒绝
       }
@@ -837,7 +1010,7 @@ std::optional<Target> lesson04_tracking(
       return std::nullopt;
     }
 
-    // 第二帧：两帧位置差作为初始速度，初始化卡尔曼滤波器。
+    // 第二帧：两帧位置差作为初始速度，初始化 EKF。
     const Eigen::Vector3d initial_velocity =
         (observation.p_world - state.previous_position) / dt;
     // 初始化速度物理上界门：跨物体配对产生的位置跳变会使 v0 超物理上限，
@@ -850,10 +1023,14 @@ std::optional<Target> lesson04_tracking(
       state.last_seen = timestamp;
       return std::nullopt;
     }
-    initialize_filter(state, observation.p_world, initial_velocity, timestamp);
+    // 第二帧：两帧位置差作为初始速度，初始化 EKF。速度协方差按差分
+    // 口径设置（见 initialize_filter，E029 第 8 条）。
+    initialize_filter(state, observation.p_world, initial_velocity, dt,
+                      timestamp);
     state.has_previous = false;
     state.has_last_seen = true;
     state.last_seen = timestamp;
+    state.last_plate_yaw = observation.world_yaw;  // 板朝向外部输入（预测框/观测模型）
     state.has_prediction = false;
     state.has_prediction_error = false;
 
@@ -868,7 +1045,7 @@ std::optional<Target> lesson04_tracking(
     return target;
   }
 
-  // 4. 后续帧：先预测到当前时刻，再用 PnP 测量更新。
+  // 4. 后续帧：先预测到当前时刻，再用角点观测做 EKF 非线性更新。
   const double dt = seconds_between(timestamp, state.last_update);
   if (!(dt > 0.0) || dt > kMaxDt) {
     // 时间戳重复/倒退或间隔太大：重置，回到“第一帧”状态。
@@ -881,29 +1058,40 @@ std::optional<Target> lesson04_tracking(
     return std::nullopt;
   }
 
-  kalman_predict(state, dt);
-  kalman_update(state, observation.p_world);
+  ekf_predict(state, dt);
+  std::array<cv::Point2f, 4> undistorted{};
+  if (undistort_corners(observation.corners, calibration, undistorted)) {
+    // 板朝向由检测/PnP 外部提供（非滤波状态），只更新位置/速度/加速度。
+    ekf_update(state, undistorted, observation.world_yaw, q, calibration);
+  }
   state.last_update = timestamp;
   state.has_last_seen = true;
   state.last_seen = timestamp;
+  state.last_plate_yaw = observation.world_yaw;  // 板朝向外部输入（预测框口径）
 
   Target target;
   target.position = state.x.head<3>();
   target.velocity = state.x.segment<3>(3);
   target.acceleration = state.x.segment<3>(6);
+  target.omega = 0.0;  // 平移 EKF 不估计旋转角速度（模型切换只读 RM omega）
   target.fresh_observation = true;  // 刚用新观测更新
 
   // 4.5 RM 分支接管输出（预测框换用整车预测）；CA 分支保持 CA 输出。
   if (rm_mode) {
     if (auto vt = rm_target(true)) {
+      snapshot_rm(*vt);
       draw_vehicle_prediction(state, *vt, q, calibration);
       if (kDebugPrint) print_rm_debug(state.rotation, state);
       return vt;
     }
   }
 
-  // 5. n ms 预测：p_pred = p_now + v * n，必须在世界系做。
+  // 5. n ms 预测：p_pred = p_now + v * n + ½a·n²，必须在世界系做。
   // n 默认 250 ms，由 TrackingState::prediction_horizon 提供，可运行时修改。
+  // E029：预测框 = 矩形模型在预测位置 + 当前帧 PnP 朝向（外部输入，平移
+  // 目标板朝向近恒定；漏检 hold 沿用 last_plate_yaw）下的完整透视投影
+  // （世界角点 → 相机 → 内参含畸变），不用"检测角点 + 像素平移"。图像
+  // 四边形随观察角度自然呈梯形，不强行拉成矩形。
   state.has_prediction = false;
   state.plate_predictions.fill(TrackingState::PlatePrediction{});
   double horizon = state.prediction_horizon;
@@ -911,27 +1099,34 @@ std::optional<Target> lesson04_tracking(
   const Eigen::Vector3d predicted_position =
       target.position + target.velocity * horizon +
       0.5 * target.acceleration * horizon * horizon;
-  if (predicted_position.allFinite()) {
-    const Eigen::Vector3d predicted_camera =
-        world_to_camera(predicted_position, q, calibration);
-    const cv::Point2f current_pixel =
-        project_camera_point(to_eigen(observation.tvec), calibration);
-    if (predicted_camera.z() > 0.05) {
-      const cv::Point2f predicted_pixel =
-          project_camera_point(predicted_camera, calibration);
-      const cv::Point2f shift = predicted_pixel - current_pixel;
-      if (std::isfinite(shift.x) && std::isfinite(shift.y)) {
-        for (std::size_t i = 0; i < observation.corners.size(); ++i) {
-          state.predicted_corners[i] = observation.corners[i] + shift;
-        }
-        state.has_prediction = true;
-        state.pending_predictions.push_back(
-            TrackingState::PendingPrediction{
-                timestamp +
-                    std::chrono::duration_cast<TimePoint::duration>(
-                        std::chrono::duration<double>(horizon)),
-                predicted_position});
+  const double predicted_yaw = state.last_plate_yaw;
+  if (predicted_position.allFinite() && std::isfinite(predicted_yaw)) {
+    const auto predicted_corners_world =
+        corners_world(predicted_position, predicted_yaw);
+    std::array<cv::Point2f, 4> pixels{};
+    bool all_ok = true;
+    for (std::size_t i = 0; i < 4; ++i) {
+      const Eigen::Vector3d cam =
+          world_to_camera(predicted_corners_world[i], q, calibration);
+      if (!(cam.z() > 0.05)) {
+        all_ok = false;
+        break;
       }
+      pixels[i] = project_camera_point(cam, calibration);
+      if (!std::isfinite(pixels[i].x) || !std::isfinite(pixels[i].y)) {
+        all_ok = false;
+        break;
+      }
+    }
+    if (all_ok) {
+      state.predicted_corners = pixels;
+      state.has_prediction = true;
+      state.pending_predictions.push_back(
+          TrackingState::PendingPrediction{
+              timestamp +
+                  std::chrono::duration_cast<TimePoint::duration>(
+                      std::chrono::duration<double>(horizon)),
+              predicted_position});
     }
   }
 
