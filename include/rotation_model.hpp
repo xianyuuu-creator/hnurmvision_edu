@@ -77,7 +77,7 @@ constexpr double kReanchorMismatchS = 1.2;  // s
 constexpr double kCoastEnterS = 0.4;        // s
 // COASTING 外推上限：短时漏检期间模型继续输出预测（开火由 aim_sigma
 // 置信门控），超过后 predict_ok 过期、上层退回 CA。
-constexpr double kCoastHoldMax = 3.0;       // s
+constexpr double kCoastHoldMax = 0.7;       // s
 constexpr double kHardRejectSigma = 4.0;   // 回归硬拒：|r| > 4σ 置 0 再拟合
 // 连续时间估计先验权重：GN 代价中向"上一帧已接受估计"加 Tikhonov 项
 // λ·(‖C−C_prev‖²+(r−r_prev)²)。部分弧上 (Cx,r) 弱可观测，无先验时 GN
