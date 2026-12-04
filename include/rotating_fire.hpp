@@ -53,7 +53,7 @@ constexpr double kMaxGimbalResidualRate = 0.8;   // rad/s，云台残余角速�
 constexpr int kGimbalSettleFrames = 3;           // 连续低速率帧数（判定云台已静止，
                                                  // 避免 EMA 长尾阻滞发射）
 constexpr double kFireInterval = 0.10;           // s，真实射击冷却周期（10 Hz）
-constexpr int kFireStableFrames = 2;             // 连续有效帧门
+constexpr int kFireStableFrames = 3;             // 连续有效帧门
 // ---- 云台到达模型（与仿真实现一致：命令目标角以最大角速度沿最短弧
 //      匀速逼近，无惯性与滞后常数——不是固定提前角/前馈）----
 constexpr double kGimbalSlewRate = 2.5;          // rad/s，仿真 vehicle.gimbal_rotation_speed
