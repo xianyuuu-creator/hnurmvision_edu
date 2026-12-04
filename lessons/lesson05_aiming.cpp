@@ -337,16 +337,12 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   //     爬升/衰减作为证据度量，输出为单模型真实板命中点（λ≥0.7 切入
   //     RM、<0.3 切回 CA，迟滞防抖），切换由限速器在控制层平滑。
   static takeover::Blender blender;
-  // 换板转向期（云台未对准新命中点）CA/RM 命中点偏离是"选板切换后的
-  // 云台转场"，不作接管证据（模型健康仍由残差/圆心/ω 稳定门把关），
-  // 防 Blender 把换板转向误判为 RM 失稳。
-  static bool prev_switch_turning = false;
-  const double ca_rm_dist_raw =
-      vehicle_mode && solved.ok ? (aim_rm - aim_ca).norm() : 0.0;
-  const double ca_rm_dist = prev_switch_turning ? 0.0 : ca_rm_dist_raw;
+  // RM 模式下 CA 命中点只是当前正对板的零速度快照，RM 命中点则是
+  // 指定物理板在未来命中时刻的位置；两者天然不同，不能拿差值判定 RM 健康。
+  // RM 的接管证据只看自身拟合质量、预测有效期和几何连续性。
   const double lambda = blender.update(
       dt_frame, target.rm_valid, target.rm_predict_ok, target.center,
-      target.omega, target.rm_residual, ca_rm_dist, target.fresh_observation);
+      target.omega, target.rm_residual, 0.0, target.fresh_observation);
   static bool rm_engaged = false;
   rm_engaged = vehicle_mode &&
                ((rm_engaged && lambda >= 0.3) || (!rm_engaged && lambda >= 0.7));
@@ -355,7 +351,6 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     rf_ctrl.reset();
   }
   prev_rm_engaged = rm_engaged;
-  bool switch_turning = false;  // 本帧是否处于预测换板转动期
   rotating_fire::Output rf_out;
   if (rm_engaged && vehicle_mode) {
     rotating_fire::Input rf_in;
@@ -389,10 +384,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
       solved = rf_out.solve;
       aim_rm = solved.aim_point;
     }
-    switch_turning = rf_out.phase == rotating_fire::FirePhase::AIMING &&
-                      rf_out.stop_reason == rotating_fire::StopReason::GIMBAL;
   }
-  prev_switch_turning = switch_turning;
 
   // 换板时间线日志（诊断：计划启动时刻、实际切换时刻、板身份一致性）。
   static rotating_fire::FirePhase prev_rf_phase = rotating_fire::FirePhase::AIMING;
