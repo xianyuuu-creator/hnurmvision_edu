@@ -178,23 +178,13 @@ class AreaSelector {
       if (out_locked_area) *out_locked_area = locked_area_;
       return slot_;
     }
-    // ---- 强制换板：ρ = 锁定板面积 / 最大候选面积 < kAreaForceRatio
-    //      时直接启动换板（不等普通面积优势确认）。强制与普通两条路径
-    //      都受短防抖 kAreaSwitchDwellFrames 约束（换板期间身份锁定，
-    //      防阈值附近反复切换）；锁定板不可攻击的安全路径不受限。----
-    if (rho_ < kAreaForceRatio &&
-        frames_since_switch_ >= kAreaSwitchDwellFrames) {
-      slot_ = best_slot;
-      ++switch_count_;
-      candidate_ = -1;
-      confirm_ = 0;
-      frames_since_switch_ = 0;
-      if (out_locked_area) *out_locked_area = locked_area_;
-      return slot_;
-    }
-    // 普通路径（滞回）：候选面积需明显更大（相对优势）且连续确认，防
-    // 面积微小波动反复换板。
-    if (best_area > locked_area_ * (1.0 + kAreaSwitchMargin)) {
+    // 强制换板（ρ 低）与普通面积优势共用同一候选确认链。
+    // ρ 触发只代表锁定板已明显变窄，仍需同一候选连续出现，避免
+    // 临界帧的最大面积候选抖动直接改变物理板身份。
+    const bool force_switch = rho_ < kAreaForceRatio;
+    const bool area_advantage =
+        best_area > locked_area_ * (1.0 + kAreaSwitchMargin);
+    if (force_switch || area_advantage) {
       if (candidate_ == best_slot) {
         ++confirm_;
       } else {
