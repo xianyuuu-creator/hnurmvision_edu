@@ -1099,6 +1099,8 @@ std::optional<Target> lesson04_tracking(
   }
 
   ekf_predict(state, dt);
+  // 预测已经推进到当前帧；即使测量更新被拒，hold_target 也不能重复推进同一段 dt。
+  state.last_update = timestamp;
   // E030 任务二：EKF 是否真正接受本帧观测——区分"检测到装甲板 / PnP
   // 成功 / 数据关联成功 / EKF 接受更新"四个层级；只有 EKF 接受后才允许
   // 刷新 last_update/last_seen/has_last_seen/last_plate_yaw 与
