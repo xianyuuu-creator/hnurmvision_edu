@@ -333,19 +333,12 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
       if (solved.ok) aim_rm = solved.aim_point;
     }
   }
-  // 3c. 输出选择：禁止把可能属于不同板的命中点做三维融合——λ 连续
-  //     爬升/衰减作为证据度量，输出为单模型真实板命中点（λ≥0.7 切入
-  //     RM、<0.3 切回 CA，迟滞防抖），切换由限速器在控制层平滑。
-  static takeover::Blender blender;
-  // RM 模式下 CA 命中点只是当前正对板的零速度快照，RM 命中点则是
-  // 指定物理板在未来命中时刻的位置；两者天然不同，不能拿差值判定 RM 健康。
-  // RM 的接管证据只看自身拟合质量、预测有效期和几何连续性。
-  const double lambda = blender.update(
-      dt_frame, target.rm_valid, target.rm_predict_ok, target.center,
-      target.omega, target.rm_residual, 0.0, target.fresh_observation);
+  // RM 是独立整车相位模型；vehicle_mode 已由 RM 角速度迟滞与
+  // predict_ok 决定。RM 模式直接使用统一相位弹道解，避免把当前正对板
+  // 的 CA 零速度快照当作中间预测，再在接管完成时跳到未来命中点。
   static bool rm_engaged = false;
-  rm_engaged = vehicle_mode &&
-               ((rm_engaged && lambda >= 0.3) || (!rm_engaged && lambda >= 0.7));
+  rm_engaged = vehicle_mode && target.rm_valid && target.rm_predict_ok;
+  const double lambda = rm_engaged ? 1.0 : 0.0;
 
   if (rm_engaged && !prev_rm_engaged) {
     rf_ctrl.reset();
