@@ -252,7 +252,8 @@ class Controller {
       for (int i = 0; i < kArrivalIterations; ++i) {
         const double ay =
             std::atan2(out.solve.aim_point.y(), out.solve.aim_point.x());
-        const double t_rem = launch_delay + out.solve.t_flight;  // 现在→命中
+        const double t_rem =
+            in.latency + launch_delay + out.solve.t_flight;  // 现在→命中
         const double t_slew =
             std::hypot(plate_value::wrap_pi(ay - in.gimbal_bearing_rad),
                        out.solve.pitch_angle - in.gimbal_pitch_rad) /
