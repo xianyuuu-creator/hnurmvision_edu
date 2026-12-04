@@ -305,10 +305,10 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     aim_ca = predict_aim(age + t_flight + kExtraLeadTime);
   }
   // 3b. 旋转模型（RM）命中点。旋转靶的选板/预测/弹道/开火已拆入独立
-  //     模块 rotating_fire；本处的无锁选板解只作未接管时的回退（ca_rm_dist
-  //     证据与展示用），一旦模块持有板身份，本帧不再跑选板解——切换期间
-  //     旧选板逻辑不得把目标抢回 B 之外的板。
-  Eigen::Vector3d aim_rm = aim_ca;
+  //     模块 rotating_fire；本处的无锁选板解只作未接管时的一次性获取
+  //     （RF 模块尚未持有板身份时用它取得首个统一预测时刻），一旦模块
+  //     持有板身份，本帧不再跑选板解。
+  Eigen::Vector3d aim_rm = Eigen::Vector3d::Zero();  // 仅由 RM 解算赋值（无 CA 回退入口）
   hit_solver::Result solved;
   hit_solver::Input solve_in;
   static bool prev_rm_engaged = false;
@@ -333,23 +333,30 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
       if (solved.ok) aim_rm = solved.aim_point;
     }
   }
-  // 3c. 输出选择：禁止把可能属于不同板的命中点做三维融合——λ 连续
-  //     爬升/衰减作为证据度量，输出为单模型真实板命中点（λ≥0.7 切入
-  //     RM、<0.3 切回 CA，迟滞防抖），切换由限速器在控制层平滑。
-  static takeover::Blender blender;
-  // 换板转向期（云台未对准新命中点）CA/RM 命中点偏离是"选板切换后的
-  // 云台转场"，不作接管证据（模型健康仍由残差/圆心/ω 稳定门把关），
-  // 防 Blender 把换板转向误判为 RM 失稳。
-  static bool prev_switch_turning = false;
-  const double ca_rm_dist_raw =
-      vehicle_mode && solved.ok ? (aim_rm - aim_ca).norm() : 0.0;
-  const double ca_rm_dist = prev_switch_turning ? 0.0 : ca_rm_dist_raw;
-  const double lambda = blender.update(
-      dt_frame, target.rm_valid, target.rm_predict_ok, target.center,
-      target.omega, target.rm_residual, ca_rm_dist, target.fresh_observation);
+  // 3c. 旋转接管（E030 任务一）：删除 Blender λ 渐进接管——模型选择器
+  //     （lesson04）一旦确认旋转模式（vehicle_mode），瞄准预测直接使用
+  //     RM 统一相位预测，不存在"等待 λ 上升期间用 aim_ca"的路径。
+  //     RM 失效/预测过期/求解失败时禁止回退到 CA 当前板位置继续瞄准和
+  //     开火（见下方 rm_spin_hold 与 p_aim 分支）。
   static bool rm_engaged = false;
-  rm_engaged = vehicle_mode &&
-               ((rm_engaged && lambda >= 0.3) || (!rm_engaged && lambda >= 0.7));
+  // RM 失效但目标仍在旋转：抑制 CA 回退瞄准/开火。触发：上一帧在旋转
+  // 模式且本帧退出（RM 失效或预测过期，且 RM 自身角速度仍在旋转量级
+  // 或 RM 已失效无法提供角速度）。解除：RM 恢复接管（直接恢复，无渐进
+  // 混合），或 RM 有效且 |ω| 衰减到 kLowOmega 以下（旋转真正结束）。
+  static bool rm_spin_hold = false;
+  const bool rm_mode_now = vehicle_mode;
+  if (rm_mode_now) {
+    rm_spin_hold = false;  // RM 恢复：直接恢复 RM 控制
+  } else if (rm_engaged &&
+             (!target.rm_valid ||
+              std::abs(target.omega) >= model_selector::kLowOmega)) {
+    rm_spin_hold = true;  // 旋转中 RM 失效/过期：禁止 CA 回退
+  } else if (rm_spin_hold && target.rm_valid &&
+             std::abs(target.omega) < model_selector::kLowOmega) {
+    rm_spin_hold = false;  // 旋转结束（RM 自身 ω 已衰减）：恢复 CA
+  }
+  rm_engaged = rm_mode_now;
+  if (rm_spin_hold) return fail("rm lost while spinning");
 
   // 3c2. 旋转靶射击决策模块（RM 接管中）：统一实际发射时刻与弹丸命中
   //      时刻；选板/预测/弹道/云台/开火始终用同一物理板身份；独立开火
@@ -359,7 +366,6 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     rf_ctrl.reset();
   }
   prev_rm_engaged = rm_engaged;
-  bool switch_turning = false;  // 本帧是否处于预测换板转动期
   rotating_fire::Output rf_out;
   if (rm_engaged && vehicle_mode) {
     rotating_fire::Input rf_in;
@@ -392,10 +398,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
       solved = rf_out.solve;
       aim_rm = solved.aim_point;
     }
-    switch_turning = rf_out.phase == rotating_fire::FirePhase::AIMING &&
-                      rf_out.stop_reason == rotating_fire::StopReason::GIMBAL;
   }
-  prev_switch_turning = switch_turning;
 
   // 换板时间线日志（诊断：计划启动时刻、实际切换时刻、板身份一致性）。
   static rotating_fire::FirePhase prev_rf_phase = rotating_fire::FirePhase::AIMING;
@@ -407,18 +410,22 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     prev_rf_phase = rf_out.phase;
   }
 
-  Eigen::Vector3d p_aim = aim_ca;
-  // RM 接管时俯仰角/飞行时间必须用同一解算结果（混用 CA 的 t_flight
-  // 会使旋转靶垂直方向系统性偏弹）。
-  if (rm_engaged && solved.ok) {
+  // 命中点/飞行时间/仰角：旋转模式全部来自 RM 解算；求解失败即停火，
+  // 不允许回退到 CA 当前板位置继续瞄准和开火（E030 任务一）。
+  Eigen::Vector3d p_aim;
+  double phi;
+  if (rm_engaged) {
+    if (!solved.ok) return fail("rm solve failed");
     p_aim = aim_rm;
     t_flight = solved.t_flight;
+    phi = solved.pitch_angle;
+  } else {
+    p_aim = aim_ca;
+    phi = std::atan2(p_aim.z() + 0.5 * kGravity * t_flight * t_flight,
+                     std::hypot(p_aim.x(), p_aim.y()));
   }
   const double d = std::hypot(p_aim.x(), p_aim.y());
   const double z = p_aim.z();
-  const double phi = rm_engaged && solved.ok
-                         ? solved.pitch_angle
-                         : std::atan2(z + 0.5 * kGravity * t_flight * t_flight, d);
   lead_time = age + t_flight + kExtraLeadTime;
 
   // 4. 可达性与距离门控：判别式 < 0 表示弹速够不到。
@@ -562,7 +569,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     TwitchEventLog::Frame fr;
     fr.t_s = twitch_log().t_of(timestamp);
     fr.fresh = target.fresh_observation ? 1.0 : 0.0;
-    fr.lambda = lambda;
+    fr.lambda = rm_engaged ? 1.0 : 0.0;  // E030：λ 渐进接管已删除，记录模式位
     fr.rm_valid = target.rm_valid ? 1.0 : 0.0;
     fr.rm_residual = target.rm_residual;
     fr.rm_omega = target.omega;
@@ -606,7 +613,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
               << " t=" << t_flight << "s"
               << " drop=" << drop * 1000.0 << "mm"
               << " pitch=" << command.pitch * 180.0 / kPi << "deg"
-              << " lambda=" << lambda << " rm=" << (target.rm_valid ? 1 : 0)
+              << " rm_mode=" << (rm_engaged ? 1 : 0) << " rm=" << (target.rm_valid ? 1 : 0)
               << " rf=" << static_cast<int>(rf_out.phase)
               << " slot=" << rf_out.slot
               << " area=" << rf_out.locked_area
