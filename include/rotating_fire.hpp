@@ -102,7 +102,8 @@ struct Input {
   double sigma_theta = 0.0;
   double sigma_omega = 0.0;
   double bullet_speed = 0.0;
-  double latency = 0.0;     // s = 图像年龄 + 管道延迟
+  double latency = 0.0;     // s = 图像年龄 + 管道延迟（图像时刻→命中）
+  double remaining_gimbal_lead = 0.07;  // s = 当前时刻起尚未消耗的管道提前量
   bool rm_predict_ok = false;  // 旋转模型此刻可做有界预测
   double gimbal_bearing_rad = 0.0;  // 云台当前指向（世界系方位）
   double gimbal_pitch_rad = 0.0;    // 云台当前仰角（solve_slot.pitch_angle 口径）
@@ -253,7 +254,7 @@ class Controller {
         const double ay =
             std::atan2(out.solve.aim_point.y(), out.solve.aim_point.x());
         const double t_rem =
-            in.latency + launch_delay + out.solve.t_flight;  // 现在→命中
+            in.remaining_gimbal_lead + launch_delay + out.solve.t_flight;  // 当前时刻→命中
         const double t_slew =
             std::hypot(plate_value::wrap_pi(ay - in.gimbal_bearing_rad),
                        out.solve.pitch_angle - in.gimbal_pitch_rad) /
