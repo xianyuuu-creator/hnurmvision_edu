@@ -22,9 +22,38 @@ impl Plugin for ScoreboardPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Board(ScoreBook::new(SimulationConfig::default().training.damage_per_hit)))
             .init_resource::<ExportStatus>()
-            .add_systems(Startup, setup)
-            .add_systems(Update, (tick, actions, update_text, capture_preview).chain())
+            .add_systems(Startup, (setup, scripted_startup))
+            .add_systems(Update, (tick, actions, scripted_tick, update_text, capture_preview).chain())
             .add_observer(contact);
+    }
+}
+
+// 脚本化打分（无交互验证用）：启动时选靶/自动开跑；累计打分时间达到
+// auto_export_secs 即停止并导出 training_scores.json。默认配置
+// （auto_export_secs=0）不启用，保持 F6/F7/F9 交互流程不变。
+fn scripted_startup(mut board: ResMut<Board>, config: Res<SimulationConfig>) {
+    let t = &config.training;
+    if t.initial_target < 3 { board.0.select(t.initial_target); }
+    if t.auto_start { board.0.running = true; }
+}
+
+fn export_json(board: &ScoreBook) -> String {
+    let rows:Vec<_>=board.scores.iter().enumerate().map(|(i,s)| serde_json::json!({
+        "target":i,"shots":s.shots,"hits":s.hits,"off_target":s.off_target,"damage":s.damage,
+        "test_seconds":s.seconds,"accuracy_percent":s.accuracy(),"dps":s.dps()})).collect();
+    let output=serde_json::json!({"damage_per_hit":board.damage_per_hit,"targets":rows});
+    match std::fs::write("training_scores.json",serde_json::to_string_pretty(&output).unwrap()) {
+        Ok(())=>"已导出 training_scores.json".into(), Err(e)=>format!("导出失败: {e}") }
+}
+
+fn scripted_tick(mut board: ResMut<Board>, mut status: ResMut<ExportStatus>,
+                 config: Res<SimulationConfig>) {
+    let secs = config.training.auto_export_secs;
+    if !(secs > 0.0) { return; }
+    let b = &mut board.0;
+    if b.running && b.scores[b.selected].seconds >= secs {
+        b.running = false;
+        status.0 = export_json(b);
     }
 }
 
@@ -74,14 +103,8 @@ fn actions(keys: Res<ButtonInput<KeyCode>>, buttons: Query<(&Interaction,&Action
             0..=2 => board.0.select(action as usize),
             3 => board.0.running=!board.0.running,
             4 => { board.0.reset(); status.0.clear(); },
-            5 => {
-                let rows:Vec<_>=board.0.scores.iter().enumerate().map(|(i,s)| serde_json::json!({
-                    "target":i,"shots":s.shots,"hits":s.hits,"off_target":s.off_target,"damage":s.damage,
-                    "test_seconds":s.seconds,"accuracy_percent":s.accuracy(),"dps":s.dps()})).collect();
-                let output=serde_json::json!({"damage_per_hit":board.0.damage_per_hit,"targets":rows});
-                status.0=match std::fs::write("training_scores.json",serde_json::to_string_pretty(&output).unwrap()) {
-                    Ok(())=>"已导出 training_scores.json".into(), Err(e)=>format!("导出失败: {e}") };
-            }, _=>{}
+            5 => status.0 = export_json(&board.0),
+            _=>{}
         }
     }
 }

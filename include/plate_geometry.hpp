@@ -36,6 +36,16 @@ constexpr double kMinEdge = 0.04;            // m，板边长物理范围
 constexpr double kMaxEdge = 0.30;            // m
 constexpr double kEmaGain = 0.3;             // 参数更新增益
 constexpr int kConfidenceSamples = 30;       // 置信度饱和样本数
+// 几何启用门：置信度达到它才允许学习几何进入下游（export_set/hit_solver/
+// 反解中心），此前一律用默认矩形先验——低样本数下首次观测就把几何注入
+// 下游，会把噪声/错误原点锚定进整车模型。
+constexpr double kTrustConfidence = 0.5;
+// 物理装甲板固定矩形尺寸（与 hit_solver 默认先验 140×60 mm 一致）：
+// 图像里的梯形来自透视投影，不属于物理模型——角点 EMA 只估计刚体
+// 位姿（中心/顶边方向/法线），4 角点必须约束回固定矩形，不允许逐角点
+// 独立 EMA 把物理矩形逐渐变形。
+constexpr double kPlateHalfWidth = 0.070;   // m
+constexpr double kPlateHalfHeight = 0.030;  // m
 
 class Model {
  public:
@@ -93,6 +103,7 @@ class Model {
     if (!p.has_geom) {
       for (int k = 0; k < 4; ++k) p.corners[k] = cv[k];
       p.normal = n_hat;
+      rectify(p);  // 首次存储同样约束回固定矩形
       p.has_geom = true;
       p.samples = 1;
       p.confidence = 0.1;
@@ -112,6 +123,7 @@ class Model {
       p.corners[k] = (1.0 - kEmaGain) * p.corners[k] + kEmaGain * cv[k];
     }
     p.normal = ((1.0 - kEmaGain) * p.normal + kEmaGain * n_hat).normalized();
+    rectify(p);  // 角点 EMA 后约束回固定矩形（物理尺寸不变形）
     ++p.samples;
     // 置信度 = 样本数饱和 × 接受率（拒帧比例长期才压低，不随时间累计）。
     const double total = p.samples + p.rejections;
@@ -122,6 +134,12 @@ class Model {
 
   bool has_geom(int slot) const {
     return slot >= 0 && slot < 8 && plates_[slot].has_geom;
+  }
+  // 几何是否可信（置信度门）：只有足够多稳定观测后才允许学习几何进入
+  // 下游（export_set/hit_solver/反解中心），此前用默认矩形先验。
+  bool trusted(int slot) const {
+    return slot >= 0 && slot < 8 && plates_[slot].has_geom &&
+           plates_[slot].confidence >= kTrustConfidence;
   }
   double confidence(int slot) const {
     return (slot >= 0 && slot < 8) ? plates_[slot].confidence : 0.0;
@@ -135,9 +153,10 @@ class Model {
   }
 
   // 输出到 PlateGeometrySet（供 Target/hit_solver/画面预测共用）。
+  // 只输出达到置信度门的几何（trusted）；未达门用默认矩形先验。
   void export_set(PlateGeometrySet& set, int plate_count) const {
     for (int i = 0; i < plate_count && i < 8; ++i) {
-      set.has[i] = plates_[i].has_geom;
+      set.has[i] = trusted(i);
       for (int k = 0; k < 4; ++k) set.corners[i][k] = plates_[i].corners[k];
     }
   }
@@ -152,6 +171,27 @@ class Model {
     Eigen::Vector3d normal = Eigen::Vector3d::UnitZ();
   };
   Plate plates_[8];
+
+  // 刚体矩形约束：由 4 角点估计中心/顶边方向/法线，把角点重生成固定
+  // 尺寸矩形（角点序 左上/右上/右下/左下 保持）。物理板尺寸不变，图像
+  // 梯形由透视投影产生，不进物理模型。
+  static void rectify(Plate& p) {
+    const Eigen::Vector3d center =
+        0.25 * (p.corners[0] + p.corners[1] + p.corners[2] + p.corners[3]);
+    Eigen::Vector3d u = p.corners[1] - p.corners[0];
+    const double ul = u.norm();
+    if (ul < 1e-9) return;
+    u /= ul;
+    const Eigen::Vector3d n = p.normal.normalized();
+    Eigen::Vector3d v = n.cross(u);
+    const double vl = v.norm();
+    if (vl < 1e-9) return;
+    v /= vl;
+    p.corners[0] = center - kPlateHalfWidth * u + kPlateHalfHeight * v;
+    p.corners[1] = center + kPlateHalfWidth * u + kPlateHalfHeight * v;
+    p.corners[2] = center + kPlateHalfWidth * u - kPlateHalfHeight * v;
+    p.corners[3] = center - kPlateHalfWidth * u - kPlateHalfHeight * v;
+  }
 };
 
 // ---- 板可见性（正反面 + 车体遮挡，全部由三维几何判定）----

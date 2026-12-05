@@ -45,7 +45,8 @@ namespace training {
 namespace rotating_fire {
 
 // ---- 旋转靶射击参数（集中配置）----
-constexpr double kFireGimbalYawTol = 0.10;       // rad，对准进入门
+constexpr double kFireGimbalYawTol = 0.10;       // rad，对准进入门（暂保留固定容差口径；
+                                                 // 矩形命中判定已实现为诊断量，待标定后再收紧）
 constexpr double kFireGimbalPitchTol = 0.06;     // rad
 constexpr double kFireKeepRatio = 1.5;           // 保持滞回系数（对准/σ/残余速率）
 constexpr double kMaxFireAimSigma = 0.05;        // m，命中点预测不确定度门
@@ -87,6 +88,9 @@ enum class StopReason {
 
 struct Input {
   Eigen::Vector3d center = Eigen::Vector3d::Zero();
+  // 车心速度（m/s，整车平移-旋转解耦）：选板/弹道/预测与 lesson04 预测框
+  // 使用同一份中心平移预测（hit_solver::plate_pose 的 C(t+Δt)=C+V·Δt）。
+  Eigen::Vector3d center_velocity = Eigen::Vector3d::Zero();
   Eigen::Vector3d muzzle = Eigen::Vector3d::Zero();
   double theta_now = 0.0;   // 统一车辆相位（图像时刻）
   double omega = 0.0;       // rad/s
@@ -103,6 +107,10 @@ struct Input {
   double sigma_omega = 0.0;
   double bullet_speed = 0.0;
   double latency = 0.0;     // s = 图像年龄 + 管道延迟
+  // 云台反馈角距当前时刻已过的时间（s，= 图像年龄）：反馈角是图像时刻
+  // 的，到达判断必须先把反馈角按命令限速预测到当前时刻，时间基准才与
+  // t_fire/t_hit 一致（否则漏算图像年龄段的云台运动）。
+  double gimbal_feedback_age = 0.0;
   bool rm_predict_ok = false;  // 旋转模型此刻可做有界预测
   double gimbal_bearing_rad = 0.0;  // 云台当前指向（世界系方位）
   double gimbal_pitch_rad = 0.0;    // 云台当前仰角（solve_slot.pitch_angle 口径）
@@ -131,6 +139,9 @@ struct Output {
   double cmd_yaw = 0.0;
   double cmd_pitch = 0.0;
   bool shoot = false;
+  // 诊断：发射方向抛物线是否穿过最终预测时刻板矩形（命中判定门候选，
+  // 待中心/相位误差标定后启用；当前门控仍用固定容差）。
+  bool geom_hit = false;
 };
 
 class Controller {
@@ -147,6 +158,9 @@ class Controller {
     raw_rate_ = 0.0;
     settled_ = 0;
     has_prev_gimbal_ = false;
+    has_prev_cmd_ = false;
+    prev_cmd_yaw_ = 0.0;
+    prev_cmd_pitch_ = 0.0;
     last_chosen_slot_ = -1;
     last_chosen_area_ = 0.0;
   }
@@ -178,6 +192,21 @@ class Controller {
     prev_pitch_ = in.gimbal_pitch_rad;
     has_prev_gimbal_ = true;
 
+    // 云台反馈角预测到当前时刻：反馈角是图像时刻的，图像年龄期间云台
+    // 仍在按上一帧命令限速转动——沿上一帧命令方向按 kGimbalSlewRate
+    // 外推（与仿真响应模型一致），不能把图像时刻反馈当成当前角度。
+    const double feedback_age = std::clamp(in.gimbal_feedback_age, 0.0, 0.5);
+    double gimbal_yaw_now = in.gimbal_bearing_rad;
+    double gimbal_pitch_now = in.gimbal_pitch_rad;
+    if (has_prev_cmd_) {
+      const double max_step = kGimbalSlewRate * feedback_age;
+      gimbal_yaw_now += std::clamp(
+          plate_value::wrap_pi(prev_cmd_yaw_ - gimbal_yaw_now), -max_step,
+          max_step);
+      gimbal_pitch_now +=
+          std::clamp(prev_cmd_pitch_ - gimbal_pitch_now, -max_step, max_step);
+    }
+
     // ---- 1) 预测可信门：旋转模型失效 → 不接管（调用方回退 CA）----
     if (!in.rm_predict_ok) {
       selector_.reset();
@@ -192,6 +221,7 @@ class Controller {
     hit_solver::Input hs;
     hs.muzzle = in.muzzle;
     hs.center = in.center;
+    hs.center_velocity = in.center_velocity;
     hs.radius = in.radius;
     hs.theta_now = in.theta_now;
     hs.omega = in.omega;
@@ -220,13 +250,44 @@ class Controller {
       last_chosen_area_ = area;
     }
 
-    // ---- 3) 弹道解（锁定板，统一预测时刻）+ 面积选板 + 到达约束调度 ----
+    // ---- 3) 弹道解 + 面积选板 + 到达约束调度。选板确认链/防抖是帧级
+    //      状态（候选需连续多帧确认），每帧只在**最终命中时刻**推进一
+    //      次；到达约束迭代只对锁定板求解（发射调度延迟只改变命中时刻，
+    //      到不了才顺延），最终命中时刻再统一比较全部候选板——目标板
+    //      改变必须重解弹道，不得沿用旧板解。----
     double launch_delay = kFireLaunchDelay;
     out.solve = hit_solver::solve_slot(hs, selector_.slot(), launch_delay);
     int target_slot = selector_.slot();
     double locked_area = 0.0;
     if (out.solve.ok) {
-      // 统一预测时刻选板：在锁定板命中时刻比较全部板真实投影面积。
+      double arrival_extra = 0.0;
+      for (int i = 0; i < kArrivalIterations; ++i) {
+        // 到达约束调度：云台从当前预测角度以 kGimbalSlewRate 沿最短弧
+        // 转向锁定板命中时刻瞄准点。到不了就把发射调度延迟顺延到"到达
+        // 即命中"的新命中时刻并重解弹道（板位置按同一几何链重新计算）。
+        // 顺延量逐帧从当前云台误差重算（逼近时单调减小，不跨帧累积），
+        // 受 kMaxArrivalDelayS 上限约束。
+        const double ay =
+            std::atan2(out.solve.aim_point.y(), out.solve.aim_point.x());
+        // 时间基准统一到"当前时刻"：反馈角已预测到当前时刻，剩余时间 =
+        // 管道延迟（latency − 反馈年龄）+ 发射调度 + 飞行时间。
+        const double t_rem = (in.latency - feedback_age) + launch_delay +
+                             out.solve.t_flight;
+        const double t_slew =
+            std::hypot(plate_value::wrap_pi(ay - gimbal_yaw_now),
+                       out.solve.pitch_angle - gimbal_pitch_now) /
+            kGimbalSlewRate;
+        if (!(t_rem > 0.0) || t_slew <= t_rem + kArrivalTolS) break;
+        const double extra =
+            std::min(t_slew - t_rem, kMaxArrivalDelayS - arrival_extra);
+        if (extra <= kArrivalTolS) break;
+        launch_delay += extra;
+        arrival_extra += extra;
+        out.solve = hit_solver::solve_slot(hs, selector_.slot(), launch_delay);
+        if (!out.solve.ok) break;
+      }
+      // 统一预测时刻选板：在**最终命中时刻**比较全部板真实投影面积与
+      // 可攻击性（每帧只推进一次确认链）。
       target_slot = selector_.update(hs, out.solve.lead_time, in.muzzle,
                                      &locked_area);
       if (target_slot != last_chosen_slot_ && last_chosen_slot_ >= 0) {
@@ -237,34 +298,27 @@ class Controller {
       }
       last_chosen_slot_ = target_slot;
       last_chosen_area_ = locked_area;
-      if (target_slot != selector_.slot() ||
-          target_slot != (out.solve.ok ? out.solve.slot : -1)) {
-        // 目标板改变：同一命中时刻口径重解该板（选板与弹道同一块板）。
+      if (target_slot != (out.solve.ok ? out.solve.slot : -1)) {
+        // 目标板改变：同一命中时刻口径重解该板（选板与弹道同一块板），
+        // 并做一次到达约束复核（换板后到不了则顺延、重解，有界一次）。
         out.solve = hit_solver::solve_slot(hs, target_slot, launch_delay);
-      }
-      // 到达约束调度：云台从当前角度以 kGimbalSlewRate 沿最短弧转向
-      // 命中时刻瞄准点（仿真实际响应模型：匀速限速跟随，无滞后常数）。
-      // 若按当前命中时刻到不了，把发射调度延迟顺延到"到达即命中"的新
-      // 命中时刻并重解弹道——预测时刻改变后板位置按同一几何链重新计算
-      // （同一块板）。顺延量逐帧从当前云台误差重算（云台逼近时单调
-      // 减小，不跨帧累积），并受 kMaxArrivalDelayS 上限约束。
-      double arrival_extra = 0.0;
-      for (int i = 0; i < kArrivalIterations; ++i) {
-        const double ay =
-            std::atan2(out.solve.aim_point.y(), out.solve.aim_point.x());
-        const double t_rem = launch_delay + out.solve.t_flight;  // 现在→命中
-        const double t_slew =
-            std::hypot(plate_value::wrap_pi(ay - in.gimbal_bearing_rad),
-                       out.solve.pitch_angle - in.gimbal_pitch_rad) /
-            kGimbalSlewRate;
-        if (!(t_rem > 0.0) || t_slew <= t_rem + kArrivalTolS) break;
-        const double extra =
-            std::min(t_slew - t_rem, kMaxArrivalDelayS - arrival_extra);
-        if (extra <= kArrivalTolS) break;
-        launch_delay += extra;
-        arrival_extra += extra;
-        out.solve = hit_solver::solve_slot(hs, target_slot, launch_delay);
-        if (!out.solve.ok) break;
+        if (out.solve.ok) {
+          const double ay2 =
+              std::atan2(out.solve.aim_point.y(), out.solve.aim_point.x());
+          const double t_rem2 = (in.latency - feedback_age) + launch_delay +
+                                out.solve.t_flight;
+          const double t_slew2 =
+              std::hypot(plate_value::wrap_pi(ay2 - gimbal_yaw_now),
+                         out.solve.pitch_angle - gimbal_pitch_now) /
+              kGimbalSlewRate;
+          const double extra2 =
+              std::min(t_slew2 - t_rem2, kMaxArrivalDelayS - arrival_extra);
+          if (extra2 > kArrivalTolS) {
+            launch_delay += extra2;
+            arrival_extra += extra2;
+            out.solve = hit_solver::solve_slot(hs, target_slot, launch_delay);
+          }
+        }
       }
       // 顺延事件诊断：只在顺延出现/结束时各打一条，记录量级。
       if (arrival_extra > 1e-3 && !was_delaying_) {
@@ -313,10 +367,63 @@ class Controller {
       // 到达后，而不是让云台追一个永远赶不上的命中时刻）。
       out.cmd_yaw = aim_yaw;
       out.cmd_pitch = aim_pitch;
+      // 记录本帧命令（下一帧把图像时刻反馈角按此方向限速外推到当前）。
+      prev_cmd_yaw_ = aim_yaw;
+      prev_cmd_pitch_ = aim_pitch;
+      has_prev_cmd_ = true;
+    }
+    // 命中判定：暂保留 main 固定 yaw/pitch 容差门（矩形弹道命中判定已
+    // 实现为诊断量 geom_hit——过度收紧门控会把开火占空比打塌，待中心/
+    // 相位误差标定后再切换）。
+    bool geom_hit = false;  // 诊断：发射方向抛物线是否穿过最终预测时刻板矩形
+    if (out.solve.ok) {
+      const double t_to_fire = in.latency + launch_delay;  // 图像时刻→发射
+      const double max_step = kGimbalSlewRate * std::max(t_to_fire, 0.0);
+      const double fire_yaw =
+          gimbal_yaw_now + std::clamp(plate_value::wrap_pi(aim_yaw -
+                                                           gimbal_yaw_now),
+                                      -max_step, max_step);
+      const double fire_pitch =
+          gimbal_pitch_now +
+          std::clamp(aim_pitch - gimbal_pitch_now, -max_step, max_step);
+      const Eigen::Vector3d dir(std::cos(fire_pitch) * std::cos(fire_yaw),
+                                std::cos(fire_pitch) * std::sin(fire_yaw),
+                                std::sin(fire_pitch));
+      const hit_solver::PlatePose pose =
+          hit_solver::plate_pose(hs, out.solve.lead_time, target_slot);
+      // 抛物线：p(t) = muzzle + v₀·dir·t + ½g·t²；解与板面 (pose.position,
+      // pose.front_normal) 的交点，取正根，判板内区域。板面近似竖直时
+      // g·n≈0（二次项退化）退化为一次方程。
+      const Eigen::Vector3d g(0.0, 0.0, -hit_solver::kGravity);
+      const double a = 0.5 * g.dot(pose.front_normal);
+      const double b = in.bullet_speed * dir.dot(pose.front_normal);
+      const double c = (in.muzzle - pose.position).dot(pose.front_normal);
+      double t_hit = -1.0;
+      if (std::abs(a) > 1e-12) {
+        const double disc = b * b - 4.0 * a * c;
+        if (disc >= 0.0) t_hit = (-b + std::sqrt(disc)) / (2.0 * a);
+      } else if (std::abs(b) > 1e-12) {
+        t_hit = -c / b;  // 板面近似竖直：一次方程
+      }
+      if (t_hit > 0.0) {
+        const Eigen::Vector3d hit =
+            in.muzzle + in.bullet_speed * t_hit * dir +
+            0.5 * g * t_hit * t_hit;
+        geom_hit = true;
+        for (int k = 0; k < 4; ++k) {
+          const Eigen::Vector3d edge =
+              pose.corners[(k + 1) % 4] - pose.corners[k];
+          if (edge.cross(hit - pose.corners[k]).dot(pose.front_normal) <
+              -1e-9) {
+            geom_hit = false;
+            break;
+          }
+        }
+      }
     }
     const double yaw_err =
-        std::abs(plate_value::wrap_pi(aim_yaw - in.gimbal_bearing_rad));
-    const double pitch_err = std::abs(aim_pitch - in.gimbal_pitch_rad);
+        std::abs(plate_value::wrap_pi(aim_yaw - gimbal_yaw_now));
+    const double pitch_err = std::abs(aim_pitch - gimbal_pitch_now);
     const double yaw_tol =
         keep ? kFireGimbalYawTol * kFireKeepRatio : kFireGimbalYawTol;
     const double pitch_tol =
@@ -358,6 +465,7 @@ class Controller {
     }
     was_firing_ = shoot;
     out.shoot = shoot;
+    out.geom_hit = geom_hit;
     out.phase = phase_;
     return out;
   }
@@ -377,6 +485,10 @@ class Controller {
   bool has_prev_gimbal_ = false;
   double prev_yaw_ = 0.0;
   double prev_pitch_ = 0.0;
+  // 上一帧命令角（把图像时刻反馈角限速外推到当前时刻用）。
+  bool has_prev_cmd_ = false;
+  double prev_cmd_yaw_ = 0.0;
+  double prev_cmd_pitch_ = 0.0;
   bool was_delaying_ = false;   // [arrive] 顺延事件诊断状态
   int last_chosen_slot_ = -1;   // [switch] area 事件日志状态
   double last_chosen_area_ = 0.0;

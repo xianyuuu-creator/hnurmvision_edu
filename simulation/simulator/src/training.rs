@@ -27,6 +27,11 @@ impl TrainingTarget {
         if !parked {
             if self.kind == 2 { angle += c.rotation_speed * t as f32; }
             if self.kind == 1 { p.z += c.translation_amplitude * (TAU * t as f32 / c.translation_period).sin(); }
+            // 平移+旋转联合运动（解耦验证）：旋转靶叠加沿车道正弦平移。
+            if self.kind == 2 && c.rot_translation_amplitude > 0.0 {
+                p.z += c.rot_translation_amplitude *
+                    (TAU * t as f32 / c.rot_translation_period).sin();
+            }
         }
         (p, Quat::from_rotation_y(angle))
     }
@@ -36,7 +41,8 @@ pub fn manual_targets(config: Res<SimulationConfig>) -> bool { !config.training.
 
 pub fn spawn(commands: &mut Commands, assets: &AssetServer, c: &TrainingConfig) {
     assert!(c.translation_period > 0.0 && c.translation_amplitude >= 0.0);
-    assert!(c.lane_spacing - c.translation_amplitude > 1.0,
+    assert!(c.rot_translation_period > 0.0 && c.rot_translation_amplitude >= 0.0);
+    assert!(c.lane_spacing - c.translation_amplitude.max(c.rot_translation_amplitude) > 1.0,
         "Target swept envelopes require >1m center separation");
     commands.spawn((
         Name::new("TRAINING_OBSERVER"),

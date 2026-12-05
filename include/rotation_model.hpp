@@ -1,17 +1,24 @@
 #pragma once
-// 旋转装甲板整车运动学模型（统一车辆相位）。
+// 旋转装甲板整车运动学模型（统一车辆相位；整车平移与旋转解耦）。
 //
-// 模型：板 i 位置 P_i = C + R·u(θ + i·2π/N)，u(φ) = (cos φ, sin φ, 0)，
-//       车辆相位 θ(t) = θ0 + ω·(t−t0) + ½α·(t−t0)²（α 岭回归约束，数据
-//       不足时趋 0）。观测位置角 φ_obs 与相位的关系：
+// 坐标口径：本模型只吃**中心补偿后的车体系坐标**（观测位置 − 车辆中心
+// 估计；补偿由第四讲的车辆中心 KF 完成，整车平移不进旋转状态）。圆拟合
+// 估计的是车体系内的残余圆心（应≈0）与半径，不再拟合世界圆心——运动
+// 中的世界圆心会污染圆心与相位估计。
+//
+// 模型：板 i 位置 p_i = c + R·u(θ + i·2π/N)，u(φ) = (cos φ, sin φ, 0)，
+//       c 为残余圆心（≈0）。车辆相位 θ(t) = θ0 + ω·(t−t0) + ½α·(t−t0)²
+//       （α 岭回归约束，数据不足时趋 0）。观测位置角 φ_obs 与相位关系：
 //         θ_obs = φ_obs − k·2π/N，k 取使 |wrap(θ_obs − θ_pred)| 最小者
 //       （换板只更新槽位，不切断相位链）。
 //
-// 估计流程（每次 add 全量 refit）：
-//   1) 圆拟合：法线种子（C = p − R·u(yaw) 中位数，yaw 为板外法线角）+
-//      高斯牛顿精化；种子一致性自举权重剔除异簇/假检测（距种子圆 >0.06 m
-//      或距圆心 <R/2 置 0）；r 带先验（首次强先验锚定设备参数 0.21 m，
-//      之后弱先验）；镜像分支由物理约束排除（圆心水平距离 ≥ 最近板）。
+// 估计流程（refit_frame 每帧一次全量 refit；同帧多板共享时间戳，只做
+// 一次槽位关联/拟合/门控，逐板重复拟合会推动圆心与权重计数漂移）：
+//   1) 圆拟合（残余圆心）：法线种子（c = p − R·u(yaw) 中位数，yaw 为板
+//      外法线角）+ 高斯牛顿精化；种子一致性自举权重剔除异簇/假检测
+//      （距种子圆 >0.06 m 或距圆心 <R/2 置 0）；r 带先验（首次强先验锚定
+//      设备参数 0.21 m，之后弱先验）；残余圆心受 kResidualCenterMax 上界
+//      约束（补偿失配/异目标数据拒收）。
 //   2) 槽位关联：链式预测 θ_pred = θ_prev + ω·Δt（未收敛时用 yaw 速率
 //      中位数引导）；断链判据 = 预测不确定度达到槽位歧义门限；样本权重 =
 //      关联置信度 × 距离不确定度 × 法线一致性，外加圆一致性门（0.1 m）。
@@ -62,8 +69,17 @@ constexpr double kRobustSigma = 2.5;    // 鲁棒重加权：|r| > kRobustSigma�
 constexpr double kMaxResidual = 0.025;  // m，圆拟合几何残差 RMS 门
 constexpr double kRadiusMin = 0.08;     // m
 constexpr double kRadiusMax = 0.50;     // m
-constexpr double kCenterRangeMin = 0.3; // m
-constexpr double kCenterRangeMax = 15.0;// m
+// 标准小装甲板半径（设备参数，m）：圆拟合种子/半径先验与上层反解中心
+// 的默认安装几何共用。反解中心不得使用圆拟合的半径估计——拟合半径与
+// 补偿中心会互相锁定成漂移环（半径低估 → 反解中心偏向板侧 → 圆门剔除
+// 远侧样本 → 半径更低），固定设备半径打断该环。
+constexpr double kDefaultRadius = 0.21;  // m
+// 反解中心时安装几何水平模长相对 kDefaultRadius 的允许偏差：超出即视为
+// 几何被错误原点锚定（q≈0 退化），回退默认先验。
+constexpr double kGeomRadiusTol = 0.06;  // m
+// 车体系残余圆心范数上界：输入已做中心补偿（残余圆心应≈0），超过即补偿
+// 失配/异目标数据，拒收（原世界系 kCenterRangeMin/Max 随解耦删除）。
+constexpr double kResidualCenterMax = 0.6;  // m
 constexpr double kMaxCenterStep = 0.03; // m，圆心每次拟合的最大平滑步长（稳态）
 constexpr double kMaxRadiusStep = 0.02; // m，半径每次拟合的最大平滑步长
 // 门控拟合与当前估计差超过它 = 目标切换/初始收敛：直接采用（平滑步长
@@ -84,10 +100,9 @@ constexpr double kHardRejectSigma = 4.0;   // 回归硬拒：|r| > 4σ 置 0 再
 // 会滑向"大圆套短弧"的退化解（实测 r=1.23、rms 却只 0.014，数据本身
 // 分辨不了）；先验把漂移钉在上一估计附近，数据充分时仍能逐步跟随真实
 // 变化（收敛率 ≈ 数据权重/(数据权重+λ)，约 40/43 每轮）。
-// 半径先验权重：(Cx,r) 弱方向近似平坦，先验钉住谷底漂移；首次拟合用
-// 强先验锚定设备参数 0.21 m，排除短弧浅分支。
+// 半径先验权重：(Cx,r) 弱方向近似平坦，先验钉住谷底漂移并锚定设备
+// 参数 kDefaultRadius（半径是设备常数，不随数据漂移）。
 constexpr double kCenterPriorWeight = 8.0;
-constexpr double kFirstRadiusPriorWeight = 12.0;
 constexpr double kPhaseTol = 0.35;      // rad，槽位关联歧义门限（≈0.9·π/N，N=4）
 constexpr double kOmegaDriftPrior = 0.1;// rad/s，未建模角速度漂移先验
 // 未收敛期引导 ω（yaw 速率中位数，比真值低 ~22%）的偏差尺度：
@@ -104,27 +119,57 @@ class Model {
   void set_plate_count(int n) { plate_count_ = n > 0 ? n : 4; }
   int plate_count() const { return plate_count_; }
 
-  // 本帧的每一条观测都调用一次（任意板；槽位关联在模型内部完成）。
+  // 本帧的每一条观测都入窗一次（任意板；不拟合——槽位关联与全量 refit
+  // 由本帧全部观测入窗后统一调用 refit_frame() 执行，同帧多板共享时间
+  // 戳、只做一次关联/拟合/门控，不被当成多个独立时间样本）。
+  // x/y/z 为**中心补偿后的车体系坐标**（观测位置 − 车辆中心估计；整车
+  // 平移由上层车辆中心 KF 移除，不进入旋转状态）。
   // yaw 是板外法线水平朝向角，仅作观测真伪软约束，不参与 ω 回归。
-  // 返回该观测被接受的物理板槽位（accepted 时 0..N−1，否则 −1），供
-  // 上层按物理板身份维护每板安装几何等参数。
-  int add(double x, double y, double z, double yaw, TimePoint t) {
+  void add(double x, double y, double z, double yaw, TimePoint t) {
     if (!has_t0_) {
       t0_ = t;
       has_t0_ = true;
     }
-    window_.push_back(
-        Sample{x, y, z, yaw, dt_seconds(t, t0_), 0.0, 0.0, 0.0, 0.0, false, false});
+    window_.push_back(Sample{x, y, z, yaw, dt_seconds(t, t0_), 0.0, 0.0,
+                             0.0, 0.0, false, false, -1, cur_frame_});
     while (window_.size() > kMaxWindow) window_.pop_front();
+  }
+
+  // 本帧观测全部入窗后调用一次：统一槽位关联 + 一次全量 refit。返回
+  // 本帧每条观测（按 add 顺序）被接受的物理板槽位（0..N−1；未接受
+  // −1），供上层按物理板身份维护每板安装几何等参数。
+  std::vector<int> refit_frame() {
     refit();
-    if (!accepted_last_add_ || window_.empty()) return -1;
-    const int s = window_.back().slot;
-    return (s >= 0 && s < 8) ? s : -1;
+    const std::size_t n = window_.size();
+    std::vector<int> slots;
+    slots.reserve(n);
+    for (std::size_t k = 0; k < n; ++k) {
+      const Sample& smp = window_[k];
+      if (smp.frame != cur_frame_) continue;  // 已被窗口上限挤出
+      const bool accepted = smp.assigned && smp.weight >= kChainWeightMin &&
+                            smp.slot >= 0 && smp.slot < 8;
+      slots.push_back(accepted ? smp.slot : -1);
+    }
+    ++cur_frame_;
+    return slots;
   }
 
   // 换靶/重置代际计数（每发生一次槽位重锚定或 reset 加 1）：上层据此
   // 清空随物理板身份绑定的参数（安装几何等）。
   int generation() const { return generation_; }
+
+  // 补偿坐标系平移：上层车辆中心 KF 初始化/重置导致补偿中心跳变时，
+  // 把已存样本（车体系坐标）与上一估计圆心整体平移进新坐标系——避免
+  // 窗口内新旧坐标系样本混簇污染圆拟合/槽位关联（相位 θ 是旋转相位，
+  // 不随坐标系平移变化，不动）。
+  void shift_samples(const Eigen::Vector3d& delta) {
+    for (Sample& smp : window_) {
+      smp.x += delta.x();
+      smp.y += delta.y();
+      smp.z += delta.z();
+    }
+    center_ += delta;  // 上一估计随坐标系平移：平滑步长/先验不受跳变冲击
+  }
 
   // 最近一次 refit 的全部门限是否通过。
   bool valid() const { return valid_; }
@@ -160,6 +205,8 @@ class Model {
   }
   double hold_seconds() const { return hold_s_; }
 
+  // 车体系残余圆心（输入已中心补偿，此值应≈0；世界圆心由上层车辆中心
+  // KF 给出，本模型不再估计/输出世界圆心）。
   Eigen::Vector3d center() const { return center_; }
   double radius() const { return radius_; }
   double omega() const { return omega_; }
@@ -169,7 +216,7 @@ class Model {
   double center_sigma() const { return center_sigma_; }
   double radius_sigma() const { return radius_sigma_; }
   double residual_rms() const { return residual_rms_; }
-  // 物理板 s 的高度偏移（m，相对圆拟合中心 z；未估计过为 0）。物理板
+  // 物理板 s 的高度偏移（m，相对车辆中心 z；未估计过为 0）。物理板
   // 身份 = 槽位 s（板在 θ+s·2π/N 处），换板不改变各板的高度。
   double z_offset(int s) const {
     return (s >= 0 && s < 8 && has_z_[s]) ? z_off_[s] : 0.0;
@@ -196,7 +243,7 @@ class Model {
     t0_ = TimePoint{};
     valid_ = false;
     center_ = Eigen::Vector3d::Zero();
-    radius_ = 0.21;
+    radius_ = kDefaultRadius;
     theta_ref_ = 0.0;
     t_ref_s_ = 0.0;
     last_rel_tp_ = TimePoint{};
@@ -235,6 +282,7 @@ class Model {
     bool assigned;
     bool seg_break;      // 本样本相对上一可靠样本断链（gap > kChainGap）
     int slot = -1;       // 所属物理板槽位（赋值时确定，与高度偏移关联）
+    std::uint32_t frame = 0;  // 所属观测帧（同帧样本统一一次 refit）
   };
 
   static double dt_seconds(TimePoint newer, TimePoint older) {
@@ -328,14 +376,14 @@ class Model {
           std::vector<double> cxs, cys;
           cxs.reserve(seed_n); cys.reserve(seed_n);
           for (std::size_t k = n - seed_n; k < n; ++k) {
-            cxs.push_back(window_[k].x - 0.21 * std::cos(window_[k].yaw));
-            cys.push_back(window_[k].y - 0.21 * std::sin(window_[k].yaw));
+            cxs.push_back(window_[k].x - kDefaultRadius * std::cos(window_[k].yaw));
+            cys.push_back(window_[k].y - kDefaultRadius * std::sin(window_[k].yaw));
           }
           std::sort(cxs.begin(), cxs.end());
           std::sort(cys.begin(), cys.end());
           cx = cxs[cxs.size() / 2];
           cy = cys[cys.size() / 2];
-          cr = has_center_ ? radius_ : 0.21;
+          cr = has_center_ ? radius_ : kDefaultRadius;
           // 种子一致性自举权重：全 1 起步时混簇数据的第一次拟合会把
           // 残差尺度撑大、重加权失效；距种子圆过远的样本直接 0 权重。
           for (std::size_t k = 0; k < n; ++k) {
@@ -370,11 +418,12 @@ class Model {
             jt_e[2] += wc[k] * gr * e;
           }
           jt_j[1][0] = jt_j[0][1]; jt_j[2][0] = jt_j[0][2]; jt_j[2][1] = jt_j[1][2];
-          // 半径先验：首次拟合用强权重锚定设备参数 0.21 m（排除短弧
-          // 浅分支），之后恢复弱先验由数据修正。
-          const double r_prior_w =
-              has_center_ ? kCenterPriorWeight : kFirstRadiusPriorWeight;
-          const double r_prior_target = has_center_ ? radius_ : 0.21;
+          // 半径先验：始终锚定设备参数 kDefaultRadius（半径是设备常数，
+          // 平移-旋转解耦后圆拟合不再需要从数据辨识半径；弱先验防止
+          // 短弧上 (Cx,r) 谷底退化把 r 拖离设备值——r 低估会经命中预测
+          // 直接变成系统瞄准偏差）。
+          const double r_prior_w = kCenterPriorWeight;
+          const double r_prior_target = kDefaultRadius;
           jt_e[2] += r_prior_w * (cr - r_prior_target);
           jt_j[2][2] += r_prior_w;
           // Cx/Cy 不加先验：连续性由"采纳 vs 限步长平滑"承担，换靶时
@@ -447,23 +496,11 @@ class Model {
         }
         rms = std::sqrt(sum2 / w_sum);
         const double center_range = std::sqrt(cx * cx + cy * cy + cz * cz);
-        // 镜像分支物理守卫：相机在车外，圆心水平距离必然 ≥ 最近板。
-        double min_plate_range = 1e18;
-        for (std::size_t k = 0; k < n; ++k) {
-          if (wc[k] < 0.5) continue;
-          min_plate_range =
-              std::min(min_plate_range, std::hypot(window_[k].x, window_[k].y));
-        }
-        const double center_range_h = std::hypot(cx, cy);
         if (cr < kRadiusMin || cr > kRadiusMax) fail_reason_ = 26;
-        else if (center_range < kCenterRangeMin || center_range > kCenterRangeMax)
-          fail_reason_ = 27;
+        else if (center_range > kResidualCenterMax) fail_reason_ = 27;
         else if (rms > kMaxResidual) fail_reason_ = 28;
-        else if (!(center_range_h >= min_plate_range)) fail_reason_ = 30;
         if (cr >= kRadiusMin && cr <= kRadiusMax &&
-            center_range >= kCenterRangeMin &&
-            center_range <= kCenterRangeMax && rms <= kMaxResidual &&
-            center_range_h >= min_plate_range) {
+            center_range <= kResidualCenterMax && rms <= kMaxResidual) {
           // 窗口弧长门（只算鲁棒权重内的样本）：不足 kWindowArc 时 C/r
           // 不可信（部分弧拟合偏差）。
           double a_min = spread.front(), a_max = spread.front();
@@ -615,11 +652,17 @@ class Model {
         has_last_good = true;
       }
     }
-    // 最近被接受样本的时刻（本帧任一观测被接受即更新；全部被拒则保持
-    // 上一接受时刻——持续失配计时的基准）。last_good_t 在上一循环里逐
-    // 样本推进，循环结束时 = 窗口内最近一次被接受样本的 t_s。
-    accepted_last_add_ = !window_.empty() &&
-                         window_.back().weight >= kChainWeightMin;
+    // 帧级接受：本帧任一样本被接受即算帧级接受（同一时间戳多板只构成
+    // 一帧证据，不按样本重复计数）。全部被拒则保持上一接受时刻——持续
+    // 失配计时的基准。
+    accepted_last_add_ = false;
+    for (std::size_t k = n; k-- > 0;) {
+      if (window_[k].frame != cur_frame_) break;
+      if (window_[k].weight >= kChainWeightMin) {
+        accepted_last_add_ = true;
+        break;
+      }
+    }
     if (has_last_good) last_accept_t_s_ = last_good_t;
 
     // ---- 3) 最后一段（最近一次断链之后）的可靠样本集 ----
@@ -877,6 +920,7 @@ class Model {
   }
 
   std::deque<Sample> window_;
+  std::uint32_t cur_frame_ = 0;  // 当前观测帧号（refit_frame 后递增）
   bool has_t0_ = false;
   TimePoint t0_{};
 
@@ -892,7 +936,7 @@ class Model {
   ReanchorReason last_reanchor_reason_ = ReanchorReason::NONE;
   int reanchor_count_ = 0;
   Eigen::Vector3d center_ = Eigen::Vector3d::Zero();
-  double radius_ = 0.21;
+  double radius_ = kDefaultRadius;
   double theta_ref_ = 0.0;       // 统一车辆相位（最近可靠样本处）
   double t_ref_s_ = 0.0;
   TimePoint last_rel_tp_{};      // 最近可靠样本的原始时刻

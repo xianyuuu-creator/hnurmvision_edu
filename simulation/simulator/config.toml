@@ -135,3 +135,11 @@ targets_distance = [3.0, 3.0, 3.0]
 translation_amplitude = 0.5
 translation_period = 4.0
 rotation_speed = 2.0
+# 旋转靶叠加的整车平移（平移+旋转联合运动验证；0 = 纯旋转）。
+rot_translation_amplitude = 0.0
+rot_translation_period = 4.0
+# 脚本化打分（无交互验证）：启动时选中的靶（0 静止/1 平移/2 旋转）、自动开始，
+# 累计打分 auto_export_secs 秒后自动停止并导出 training_scores.json（0 = 不启用，F6/F7/F9 交互）。
+initial_target = 0
+auto_start = false
+auto_export_secs = 0.0

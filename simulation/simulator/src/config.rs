@@ -475,6 +475,18 @@ pub struct TrainingConfig {
     pub translation_amplitude: f32,
     pub translation_period: f32,
     pub rotation_speed: f32,
+    /// Combined motion for the rotating target (kind 2): sinusoidal lane
+    /// translation on top of chassis rotation (translation-rotation decoupling
+    /// verification). 0 amplitude = pure rotation (default behavior).
+    pub rot_translation_amplitude: f32,
+    pub rot_translation_period: f32,
+    /// Scripted scoring (headless-friendly): initial selected target at startup
+    /// (0=static, 1=translating, 2=rotating), auto-start scoring, and auto
+    /// stop+export after N seconds of scored time for the selected target.
+    /// Defaults reproduce the interactive flow (F6 select, F7 start, F9 export).
+    pub initial_target: usize,
+    pub auto_start: bool,
+    pub auto_export_secs: f64,
 }
 impl Default for TrainingConfig {
     fn default() -> Self {
@@ -483,6 +495,8 @@ impl Default for TrainingConfig {
             targets_distance: [3.0, 3.0, 3.0],
             targets_y: 0.0, lane_spacing: 2.0, solo_target: true,
             translation_amplitude: 0.5,
-            translation_period: 4.0, rotation_speed: 2.0 }
+            translation_period: 4.0, rotation_speed: 2.0,
+            rot_translation_amplitude: 0.0, rot_translation_period: 4.0,
+            initial_target: 0, auto_start: false, auto_export_secs: 0.0 }
     }
 }

@@ -74,7 +74,7 @@ struct Target {
   double rm_center_sigma = 0.0;  // m，σ_C（单轴）
   double rm_radius_sigma = 0.0;  // m，σ_R
   Eigen::Vector3d center = Eigen::Vector3d::Zero();  // 车心位置，m，同一坐标系
-  Eigen::Vector3d center_velocity = Eigen::Vector3d::Zero();  // 车心速度，m/s（本阶段 RM 恒为 0：整车模型不含车心平移估计）
+  Eigen::Vector3d center_velocity = Eigen::Vector3d::Zero();  // 车心速度，m/s（平移-旋转解耦：来自独立车辆中心 KF，不再恒为 0）
   double yaw = 0.0;      // 统一车辆相位（rad，槽位 0 的参考角，世界系水平面）
   double omega = 0.0;    // 车体 yaw 角速度，rad/s（绕世界系 z 轴）
   double radius = 0.0;   // 装甲板到车心的水平半径，m

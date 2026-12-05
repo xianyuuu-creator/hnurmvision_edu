@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <iostream>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Geometry>
@@ -113,6 +114,283 @@ struct Observation {
   double area = 0.0;                 // px^2，用于第一帧选最大目标
   double world_yaw = 0.0;            // 板外法线的水平朝向角，rad，指向相机一侧
 };
+
+// ---- 车辆中心 6 维恒速度 KF（整车平移与旋转解耦）----
+// 状态 X = [Cx, Cy, Cz, Vx, Vy, Vz]ᵀ（世界系，m、m/s）。状态转移用实际帧
+// 间隔：F = [[I, dt·I],[0, I]]；过程噪声取加速度噪声 σ_a 的 CV 口径。
+// 观测 = 各板观测位置经旋转模型统一相位/板身份/安装几何反解出的车辆
+// 中心：C_obs,i = P_obs,i − R_z(θ)q_i，q_i = 板 i 车体系安装偏移
+// （plate_geom 角点均值；未估计时默认 r·u(i·2π/N) + 板高偏移）。
+// 同一帧多块有效板：逐候选马氏门剔除明显异常 → 坐标中位数鲁棒融合 →
+// 单帧只更新一次（禁止同帧重复更新）；融合后创新仍超门则整帧弃用
+// （保留预测状态）。初始化（首个反解中心，速度 0 大方差）、换靶
+// （generation 变化重置，速度不带入新目标）、时间断链（dt 异常重置）、
+// 丢失恢复（无观测仅预测，中心随 RM COASTING 外推）都按此口径处理。
+constexpr double kCenterAccelNoise = 0.6;      // m/s²，CV 过程噪声 σ_a
+constexpr double kCenterObsSigma = 0.03;       // m，单板反解中心观测噪声 σ
+constexpr double kCenterInitPosSigma = 0.15;   // m，初始化位置不确定度
+constexpr double kCenterInitVelSigma = 0.5;    // m/s，初始化速度不确定度
+constexpr double kCenterInnovationGate = 11.34;  // χ²(3, 0.99)，中心创新硬门控
+// 自举补偿中心的 EMA 增益：跟踪整车平移（0.79 m/s 峰值），低通单板
+// 可见时补偿中心在圆周上的跳动。
+constexpr double kBootstrapEmaGain = 0.3;
+
+struct CenterTracker {
+  static constexpr int kDim = 6;
+  using Mat = Eigen::Matrix<double, kDim, kDim>;
+  using Vec = Eigen::Matrix<double, kDim, 1>;
+
+  bool initialized = false;
+  Vec x = Vec::Zero();
+  Mat P = Mat::Identity();
+  TimePoint last_update{};
+  // KF 未初始化时的补偿中心：观测位置经**法线种子**反解车心的 EMA
+  // （C = p − r₀·u(yaw)，板外法线指向远离车心一侧；与旋转模型内部
+  // 种子同口径）。单板可见时观测位置均值≈板位置（不是车心），EMA 只会
+  // 追着板转/平移；法线种子直接估车心，旋转+平移自举期同样收敛。
+  Eigen::Vector3d bootstrap = Eigen::Vector3d::Zero();
+  bool has_bootstrap = false;
+  // 窗口样本当前所用补偿中心（advance 维护；补偿中心变化时把旋转模型
+  // 已存样本整体平移进新坐标系，新旧样本不混簇）。
+  Eigen::Vector3d last_comp_ = Eigen::Vector3d::Zero();
+  bool has_last_comp_ = false;
+
+  Eigen::Vector3d center() const { return x.head<3>(); }
+  Eigen::Vector3d velocity() const { return x.segment<3>(3); }
+  // 车心输出口径：KF 未初始化时回退自举中心（速度 0）。
+  Eigen::Vector3d center_estimate() const {
+    return initialized ? center()
+                       : (has_bootstrap
+                              ? bootstrap
+                              : (has_last_comp_ ? last_comp_
+                                                : Eigen::Vector3d::Zero()));
+  }
+  Eigen::Vector3d velocity_estimate() const {
+    return initialized ? velocity() : Eigen::Vector3d::Zero();
+  }
+
+  void reset() {
+    initialized = false;
+    x.setZero();
+    P.setIdentity();
+    last_update = TimePoint{};
+    has_bootstrap = false;
+    bootstrap.setZero();
+  }
+
+  // 换靶/重锚软重置：速度清零（不带入新目标）+ 位置不确定度放宽，但
+  // 保留中心位置连续——全量 reset 会让补偿中心跳变：旋转模型窗口里的
+  // 旧样本被打进混簇坐标系（引发连环重锚），且第五讲接管证据的中心
+  // 跳变门会判证据崩溃（λ 清零、开火塌掉）。新目标的反解中心经放宽的
+  // 门控快速重新锁定；未初始化时无事可做。
+  void soft_reset() {
+    if (!initialized) return;
+    x.segment<3>(3).setZero();
+    const Eigen::Matrix3d i = Eigen::Matrix3d::Identity();
+    P.setZero();
+    P.block<3, 3>(0, 0) = 0.3 * 0.3 * i;
+    P.block<3, 3>(3, 3) = kCenterInitVelSigma * kCenterInitVelSigma * i;
+  }
+
+  static Mat transition(double dt) {
+    Mat f = Mat::Identity();
+    f.block<3, 3>(0, 3) = dt * Eigen::Matrix3d::Identity();
+    return f;
+  }
+
+  static Mat process_noise(double dt) {
+    const double dt2 = dt * dt, dt3 = dt2 * dt, dt4 = dt3 * dt;
+    const double a = kCenterAccelNoise * kCenterAccelNoise;
+    const Eigen::Matrix3d i = Eigen::Matrix3d::Identity();
+    Mat q = Mat::Zero();
+    q.block<3, 3>(0, 0) = (a * dt4 / 4.0) * i;
+    q.block<3, 3>(0, 3) = (a * dt3 / 2.0) * i;
+    q.block<3, 3>(3, 0) = (a * dt3 / 2.0) * i;
+    q.block<3, 3>(3, 3) = (a * dt2) * i;
+    return q;
+  }
+
+  void predict(double dt) {
+    const Mat f = transition(dt);
+    x = f * x;
+    P = f * P * f.transpose() + process_noise(dt);
+    P = 0.5 * (P + P.transpose());
+  }
+
+  // 每帧开始调用一次：把状态推进到当前时刻并返回本帧的观测补偿中心
+  // （预测中心，或 KF 未初始化时的自举中心）。时间断链（倒退/超
+  // kMaxDt）即重置——与 CA EKF 的 kMaxDt 口径一致。补偿中心发生变化
+  // （KF 初始化/更新/重置、自举中心建立）时，把旋转模型已存样本整体
+  // 平移进新坐标系——相位 θ 是旋转相位，不随坐标系平移变化。
+  Eigen::Vector3d advance(TimePoint t, const std::vector<Observation>& obs,
+                          rotation::Model& rm) {
+    if (initialized) {
+      const double dt = seconds_between(t, last_update);
+      if (!(dt >= 0.0) || dt > kMaxDt) {
+        reset();
+      } else {
+        if (dt > 0.0) predict(dt);
+        last_update = t;
+      }
+    }
+    if (!initialized && !obs.empty()) {
+      // 法线种子反解车心：C_i = p_i − r₀·u(yaw_i)（r₀ = 设备半径）。
+      Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+      for (const Observation& o : obs) {
+        mean += o.p_world -
+                rotation::kDefaultRadius *
+                    Eigen::Vector3d(std::cos(o.world_yaw), std::sin(o.world_yaw),
+                                    0.0);
+      }
+      mean /= static_cast<double>(obs.size());
+      bootstrap = has_bootstrap
+                      ? (1.0 - kBootstrapEmaGain) * bootstrap +
+                            kBootstrapEmaGain * mean
+                      : mean;  // 初帧整步，之后 EMA 跟踪整车平移
+      has_bootstrap = true;
+    }
+    const Eigen::Vector3d comp = center_estimate();
+    if (has_last_comp_ && (comp - last_comp_).norm() > 1e-9) {
+      // 旧样本坐标系 p−C_old → p−C_new：整体平移 comp_old − comp_new。
+      const Eigen::Vector3d shift = last_comp_ - comp;
+      if (shift.norm() > 0.3) {  // 诊断：大跳变事件（限次）
+        static int diag_count = 0;
+        if (diag_count < 8) {
+          ++diag_count;
+          std::cout << "[ckf-shift] old=(" << last_comp_.x() << ", "
+                    << last_comp_.y() << ", " << last_comp_.z() << ") new=("
+                    << comp.x() << ", " << comp.y() << ", " << comp.z()
+                    << ") shift=(" << shift.x() << ", " << shift.y() << ", "
+                    << shift.z() << ") init=" << initialized << "\n";
+        }
+      }
+      rm.shift_samples(shift);
+    }
+    last_comp_ = comp;
+    has_last_comp_ = true;
+    return comp;
+  }
+
+  void initialize(const Eigen::Vector3d& c, TimePoint t) {
+    x.setZero();
+    x.head<3>() = c;
+    P.setZero();
+    const Eigen::Matrix3d i = Eigen::Matrix3d::Identity();
+    P.block<3, 3>(0, 0) = kCenterInitPosSigma * kCenterInitPosSigma * i;
+    P.block<3, 3>(3, 3) = kCenterInitVelSigma * kCenterInitVelSigma * i;
+    initialized = true;
+    last_update = t;
+  }
+
+  // 单次 3 维中心观测更新（H = [I 0]，Joseph 形式）。创新超 χ²(3,0.99)
+  // 门即弃帧（预测状态保留），返回 false。
+  bool update(const Eigen::Vector3d& z, const Eigen::Matrix3d& r) {
+    Eigen::Matrix<double, 3, kDim> h = Eigen::Matrix<double, 3, kDim>::Zero();
+    h.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity();
+    const Eigen::Matrix3d s = P.block<3, 3>(0, 0) + r;
+    const Eigen::Matrix3d s_inv = s.inverse();
+    if (!s_inv.allFinite()) return false;
+    const Eigen::Vector3d innovation = z - center();
+    const double d2 = innovation.transpose() * s_inv * innovation;
+    if (!std::isfinite(d2) || d2 > kCenterInnovationGate) return false;
+    const Eigen::Matrix<double, kDim, 3> k = P * h.transpose() * s_inv;
+    x += k * innovation;
+    const Mat i_kh = Mat::Identity() - k * h;
+    P = i_kh * P * i_kh.transpose() + k * r * k.transpose();
+    P = 0.5 * (P + P.transpose());
+    return true;
+  }
+};
+
+// 实例：整个程序只有一个跟踪器（main 持单一 TrackingState）。
+CenterTracker g_center_tracker;
+
+// 反解 + 鲁棒融合 + 单帧一次更新（解耦观测链）。
+// entries = 本帧被旋转模型槽位关联接受的 (观测, 槽位)；θ 为该时刻统一
+// 相位。KF 未初始化时用中位数直接初始化（速度 0，方差放宽）；否则逐
+// 候选门控剔除异常 → 中位数融合 → 单次更新。
+void center_update_from_plates(CenterTracker& tracker,
+                               const std::vector<std::pair<const Observation*, int>>& entries,
+                               double theta, const rotation::Model& rm,
+                               const plate_geom::Model& pg, TimePoint t) {
+  if (entries.empty()) return;
+  const double slot_step = 2.0 * kPi / rm.plate_count();
+  const double cos_theta = std::cos(theta), sin_theta = std::sin(theta);
+  std::vector<Eigen::Vector3d> c_obs;
+  c_obs.reserve(entries.size());
+  for (const auto& [obs, slot] : entries) {
+    // q_i：板 i 车体系安装偏移。安装几何仅在**高置信度（trusted）**且
+    // 水平模长与设备半径一致时使用；否则用默认先验 r0·u(i·2π/N) + 板
+    // 高偏移。r0 用设备常数 kDefaultRadius 而非圆拟合半径估计——拟合
+    // 半径与补偿中心互相锁定成漂移环（半径低估 → 反解中心偏向板侧 →
+    // 圆门剔除远侧样本 → 半径更低），固定半径打断该环。
+    const double r0 = rotation::kDefaultRadius;
+    Eigen::Vector3d q = Eigen::Vector3d::Zero();
+    if (pg.trusted(slot)) {
+      const Eigen::Vector3d* corners = pg.corners(slot);
+      q = 0.25 * (corners[0] + corners[1] + corners[2] + corners[3]);
+    }
+    const double q_h = std::hypot(q.x(), q.y());
+    if (q_h < r0 - rotation::kGeomRadiusTol ||
+        q_h > r0 + rotation::kGeomRadiusTol) {
+      q = Eigen::Vector3d(r0 * std::cos(slot * slot_step),
+                          r0 * std::sin(slot * slot_step), rm.z_offset(slot));
+    }
+    // R_z(θ)·q（车体系 → 世界系水平旋转，z 不变）：
+    // C_obs,i = P_obs,i − R_z(θ)q_i。
+    const Eigen::Vector3d q_w(cos_theta * q.x() - sin_theta * q.y(),
+                              sin_theta * q.x() + cos_theta * q.y(), q.z());
+    c_obs.push_back(obs->p_world - q_w);
+    // 诊断（初始化事件，限次）：反解链输入输出。
+    static int diag_count = 0;
+    if (!tracker.initialized && diag_count < 12) {
+      ++diag_count;
+      std::cout << "[ckf-init] slot=" << slot << " trusted=" << pg.trusted(slot)
+                << " theta=" << theta << " q=(" << q.x() << ", " << q.y()
+                << ", " << q.z() << ")"
+                << " p=(" << obs->p_world.x() << ", " << obs->p_world.y()
+                << ", " << obs->p_world.z() << ")"
+                << " c_obs=(" << (obs->p_world - q_w).x() << ", "
+                << (obs->p_world - q_w).y() << ", "
+                << (obs->p_world - q_w).z() << ")\n";
+    }
+  }
+  const auto median3 = [](const std::vector<Eigen::Vector3d>& v) {
+    Eigen::Vector3d m;
+    for (int a = 0; a < 3; ++a) {
+      std::vector<double> c;
+      c.reserve(v.size());
+      for (const Eigen::Vector3d& p : v) c.push_back(p[a]);
+      std::sort(c.begin(), c.end());
+      m[a] = c[c.size() / 2];
+    }
+    return m;
+  };
+  if (!tracker.initialized) {
+    tracker.initialize(median3(c_obs), t);
+    return;
+  }
+  // 逐候选门控（预测中心马氏距离，单板噪声口径）→ 中位数融合。
+  const Eigen::Matrix3d s_single =
+      tracker.P.block<3, 3>(0, 0) +
+      kCenterObsSigma * kCenterObsSigma * Eigen::Matrix3d::Identity();
+  const Eigen::Matrix3d s_single_inv = s_single.inverse();
+  if (!s_single_inv.allFinite()) return;
+  std::vector<Eigen::Vector3d> inliers;
+  inliers.reserve(c_obs.size());
+  for (const Eigen::Vector3d& c : c_obs) {
+    const Eigen::Vector3d innovation = c - tracker.center();
+    const double d2 = innovation.transpose() * s_single_inv * innovation;
+    if (std::isfinite(d2) && d2 <= kCenterInnovationGate) inliers.push_back(c);
+  }
+  if (inliers.empty()) return;
+  const Eigen::Vector3d z = median3(inliers);
+  const Eigen::Matrix3d r =
+      (kCenterObsSigma * kCenterObsSigma / static_cast<double>(inliers.size())) *
+      Eigen::Matrix3d::Identity();
+  // 融合后仍超门则整帧弃用（update 内部门控）。
+  tracker.update(z, r);
+}
 
 // PnP + 相机 -> 云台 -> 模型 -> map -> 世界系。返回 nullopt 表示这块板不可用。
 std::optional<Observation> observe_armor(const Armor& armor,
@@ -332,21 +610,26 @@ void initialize_filter(TrackingState& state, const Eigen::Vector3d& position,
 // 估计）；换板只改变槽位，统一车辆相位连续。
 double wrap_pi(double angle) { return std::remainder(angle, 2.0 * kPi); }
 
-// RM 分支统一输出：整车状态全部由统一车辆相位模型给出（圆心/半径/相位/
-// ω/α/不确定度），无第二个车辆估计器。position 取当前最正对枪口的板的
-// **真实板心**——整车安装几何链（geom 角点均值，或默认矩形先验 + 该板
-// 高度偏移），与 hit_solver/画面预测同一套几何，消除"预测中心/回退瞄准
-// 与实际板面高度不一致"；velocity/acceleration 为 0——旋转板的线性
-// 外推无意义，命中时刻预测由第五讲 hit_solver 承担。
+// RM 分支统一输出：旋转相位/角速度/半径/不确定度来自统一车辆相位模型，
+// 车心位置/速度来自独立的车辆中心 KF（平移-旋转解耦：RM 只吃中心补偿
+// 后的车体系坐标，其 center() 是车体系残余圆心，不再是世界圆心）。
+// position 取当前最正对枪口的板的**真实板心**——整车安装几何链（geom
+// 角点均值，或默认矩形先验 + 该板高度偏移），与 hit_solver/画面预测
+// 同一套几何，消除"预测中心/回退瞄准与实际板面高度不一致"；
+// velocity/acceleration 为 0——命中时刻预测由第五讲 hit_solver 承担
+// （板面真实运动含车心平移与旋转，见 hit_solver::plate_pose）。
 std::optional<Target> vehicle_target(const rotation::Model& rm,
                                      const plate_geom::Model& plate_model,
+                                     const CenterTracker& center_tracker,
                                      TimePoint timestamp, bool fresh) {
   if (!rm.predict_ok(timestamp)) return std::nullopt;
   Target target;
   target.has_vehicle = true;
-  target.center = rm.center();
-  target.center_velocity.setZero();  // 本阶段 RM 不含车心平移估计
-  target.radius = rm.radius();
+  target.center = center_tracker.center_estimate();
+  target.center_velocity = center_tracker.velocity_estimate();
+  // 半径 = 设备常数（圆拟合的半径估计只作诊断；拟合半径会被短弧/
+  // 补偿噪声压低，直接输出会把命中预测变成系统瞄准偏差）。
+  target.radius = rotation::kDefaultRadius;
   target.yaw = rm.theta_at(timestamp);
   target.omega = rm.omega();
   target.plate_count = rm.plate_count();
@@ -377,6 +660,7 @@ std::optional<Target> vehicle_target(const rotation::Model& rm,
   // 与 hit_solver::plate_pose 完全同源，含安装高度/偏航偏移）。
   hit_solver::Input g_in;
   g_in.center = target.center;
+  g_in.center_velocity = target.center_velocity;
   g_in.theta_now = target.yaw;
   g_in.omega = target.omega;
   g_in.alpha = target.rm_alpha;
@@ -636,14 +920,20 @@ void print_debug(const std::vector<Armor>& armors,
   std::cout << '\n';
 }
 
-void print_rm_debug(const rotation::Model& rm, const TrackingState& state) {
+void print_rm_debug(const rotation::Model& rm, const CenterTracker& ckf,
+                    const TrackingState& state) {
   static int counter = 0;
   if (++counter % 30 != 0) return;
   std::cout << std::fixed << std::setprecision(3)
             << "[lesson04-rm] valid=" << (rm.valid() ? 1 : 0)
             << " fail=" << rm.fail_reason()
-            << " center=(" << rm.center().x() << ", " << rm.center().y()
+            << " res_center=(" << rm.center().x() << ", " << rm.center().y()
             << ", " << rm.center().z() << ")"
+            << " ckf=" << (ckf.initialized ? 1 : 0)
+            << " c=(" << ckf.center().x() << ", " << ckf.center().y()
+            << ", " << ckf.center().z() << ")"
+            << " v=(" << ckf.velocity().x() << ", " << ckf.velocity().y()
+            << ", " << ckf.velocity().z() << ")"
             << " r=" << rm.radius()
             << " theta=" << rm.theta_now() * 180.0 / kPi << "deg"
             << " omega=" << rm.omega() << "rad/s"
@@ -670,7 +960,9 @@ void print_rm_debug(const rotation::Model& rm, const TrackingState& state) {
 // 第四讲：位姿、坐标与基础跟踪（CA/RM 双模型预测框架）。
 //
 // CA：单板卡尔曼滤波（9 维），负责静止/平移目标的单板运动预测。
-// RM：整车统一相位模型（rotation::Model），负责旋转目标；两个模型
+// RM：整车统一相位模型（rotation::Model），负责旋转目标；车心平移由
+// 独立的车辆中心 6 维恒速度 KF 估计（平移-旋转解耦：RM 只吃中心补偿
+// 后的车体系坐标，输出的 center/center_velocity 来自该 KF）；两个模型
 // 独立维护状态、互不写入。模型选择器（|ω| + 迟滞）决定输出走哪个
 // 分支；丢失时的 hold 由所在分支各自承担（RM 外推 / CA 外推）。
 // 输入：armors（第三讲检测输出）、timestamp（图像时刻）、imu_q（图像
@@ -723,17 +1015,46 @@ std::optional<Target> lesson04_tracking(
                 << " reanchors=" << state.rotation.reanchor_count() << "\n";
     }
     state.plate_geom.reset();
+    // 换靶/重锚：中心 KF 软重置（速度清零不带入新目标；位置保持连续，
+    // 不跳补偿坐标系、不打爆接管证据——全量重置会引发连环重锚与 λ 崩溃）。
+    g_center_tracker.soft_reset();
   }
+  // ---- 整车平移-旋转解耦：中心 KF 推进（预测到本帧）并给出补偿中心 ----
+  // 旋转模型只吃中心补偿后的车体系坐标（观测 − 车辆中心估计），整车
+  // 平移不进入旋转状态；plate_geom 反变换同样以 KF 中心为参考。
+  const Eigen::Vector3d comp_center =
+      g_center_tracker.advance(timestamp, observations, state.rotation);
+  // 同帧观测先全部入窗，refit_frame() 统一关联+拟合一次：逐板重复拟合
+  // 会把同帧多板当成独立时间样本、多次推动圆心，且权重/接受判定逐板
+  // 漂移。
   for (const Observation& o : observations) {
-    const int slot = state.rotation.add(o.p_world.x(), o.p_world.y(),
-                                        o.p_world.z(), o.world_yaw, timestamp);
+    const Eigen::Vector3d rel = o.p_world - comp_center;
+    state.rotation.add(rel.x(), rel.y(), rel.z(), o.world_yaw, timestamp);
+  }
+  const std::vector<int> slots = state.rotation.refit_frame();
+  std::vector<std::pair<const Observation*, int>> accepted_plates;
+  accepted_plates.reserve(observations.size());
+  for (std::size_t i = 0; i < observations.size() && i < slots.size(); ++i) {
+    const int slot = slots[i];
+    if (slot < 0) continue;
     // 槽位关联被接受的观测 → 反变换到车体坐标系，校正该物理板的安装
-    // 几何（检测只校正模型参数；拒帧/丢检/换板都不重置）。
-    if (slot >= 0) {
-      state.plate_geom.update(slot, o.corners_world.data(),
-                              state.rotation.center(),
-                              state.rotation.theta_at(timestamp), kPlateCount);
+    // 几何（检测只校正模型参数；拒帧/丢检/换板都不重置）。几何只在
+    // 中心 KF 已收敛时存储：自举期补偿中心 ≈ 单板位置，此时存储会把
+    // 几何锚在错误原点（q≈0），反解退化为"中心=板位置"并锁定漂移。
+    if (g_center_tracker.initialized) {
+      state.plate_geom.update(slot, observations[i].corners_world.data(),
+                              comp_center, state.rotation.theta_at(timestamp),
+                              kPlateCount);
     }
+    accepted_plates.push_back({&observations[i], slot});
+  }
+  // 用本帧被接受板反解车辆中心（C_obs,i = P_obs,i − R_z(θ)q_i），鲁棒
+  // 融合后单帧更新一次中心 KF（禁止同帧重复更新；异常观测剔除，融合
+  // 后仍超门整帧弃用）。
+  if (state.rotation.valid()) {
+    center_update_from_plates(g_center_tracker, accepted_plates,
+                              state.rotation.theta_at(timestamp),
+                              state.rotation, state.plate_geom, timestamp);
   }
   // ---- 整车模型生命周期（状态由模型导出；转换时才记录日志）----
   {
@@ -762,6 +1083,15 @@ std::optional<Target> lesson04_tracking(
                 << " reanchors=" << state.rotation.reanchor_count() << "\n";
     }
     state.rm_lifecycle = next_life;
+    static int rm_diag_counter = 0;
+    if (++rm_diag_counter % 60 == 0) {  // 诊断（限次）：模型健康度
+      std::cout << "[rm-diag] valid=" << state.rotation.valid()
+                << " fail=" << state.rotation.fail_reason()
+                << " omega=" << state.rotation.omega()
+                << " n_obs=" << observations.size()
+                << " gen=" << state.rotation.generation()
+                << " reanchors=" << state.rotation.reanchor_count() << "\n";
+    }
   }
   state.model_selector.update(state.rotation.omega(),
                               state.rotation.predict_ok(timestamp));
@@ -771,10 +1101,12 @@ std::optional<Target> lesson04_tracking(
   // 指令限速）由第五讲 takeover::Blender 承担。
   const bool rm_mode =
       state.model_selector.mode() == training::model_selector::Mode::RM;
-  // RM 分支统一输出：整车状态唯一由旋转模型给出；position 为当前最正对
-  // 枪口的板，保证 CA↔RM 切换时目标身份连续。
+  // RM 分支统一输出：旋转相位/角速度来自统一车辆相位模型，车心位置/
+  // 速度来自独立车辆中心 KF；position 为当前最正对枪口的板，保证
+  // CA↔RM 切换时目标身份连续。
   const auto rm_target = [&](bool fresh) -> std::optional<Target> {
-    return vehicle_target(state.rotation, state.plate_geom, timestamp, fresh);
+    return vehicle_target(state.rotation, state.plate_geom, g_center_tracker,
+                          timestamp, fresh);
   };
   if (observations.empty()) {
     mark_missed(state, timestamp);
@@ -897,7 +1229,7 @@ std::optional<Target> lesson04_tracking(
   if (rm_mode) {
     if (auto vt = rm_target(true)) {
       draw_vehicle_prediction(state, *vt, q, calibration);
-      if (kDebugPrint) print_rm_debug(state.rotation, state);
+      if (kDebugPrint) print_rm_debug(state.rotation, g_center_tracker, state);
       return vt;
     }
   }

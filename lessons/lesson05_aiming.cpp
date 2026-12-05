@@ -34,6 +34,9 @@ constexpr double kGravity = 9.81;  // m/s^2
 
 // 管道延迟估计（仿真实测调定）。
 constexpr double kExtraLeadTime = 0.07;  // s
+// RM 脱离迟滞：射击状态机只在连续脱离 ≥ 该帧数后重置（旋转靶转到背面/
+// 漏检会让单帧预测过期，单帧脱离不重置板锁与对准状态，恢复后无缝继续）。
+constexpr int kRmDisengageHoldFrames = 10;  // 帧，≈0.33 s @30 Hz
 
 // 门控阈值。
 constexpr double kMinRange = 0.3;        // m
@@ -355,8 +358,17 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   //      时刻；选板/预测/弹道/云台/开火始终用同一物理板身份；独立开火
   //      状态机（追踪/瞄准/待发/持续射击/换板，双阈值滞回）；按真实射击
   //      冷却周期持续发射。静止/平移路径不经过本模块。
-  if (rm_engaged && !prev_rm_engaged) {
-    rf_ctrl.reset();
+  // 射击状态机只在**持续脱离**后才重置：旋转靶转到背面/漏检会让单帧
+  // 预测过期（rm=0 一帧随即恢复），每帧重置会把板锁/选板状态/云台对准
+  // 全部作废，开火占空比塌掉——单帧脱离保持状态，恢复后无缝继续。
+  static int rm_disengaged_frames = 0;
+  if (!rm_engaged) {
+    ++rm_disengaged_frames;
+  } else if (!prev_rm_engaged) {
+    if (rm_disengaged_frames >= kRmDisengageHoldFrames) {
+      rf_ctrl.reset();
+    }
+    rm_disengaged_frames = 0;
   }
   prev_rm_engaged = rm_engaged;
   bool switch_turning = false;  // 本帧是否处于预测换板转动期
@@ -364,6 +376,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   if (rm_engaged && vehicle_mode) {
     rotating_fire::Input rf_in;
     rf_in.center = target.center;
+    rf_in.center_velocity = target.center_velocity;
     rf_in.muzzle = muzzle_offset;
     rf_in.theta_now = target.yaw;
     rf_in.omega = target.omega;
@@ -376,6 +389,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     rf_in.sigma_omega = target.rm_omega_sigma;
     rf_in.bullet_speed = bullet_speed;
     rf_in.latency = solve_in.latency;
+    rf_in.gimbal_feedback_age = age;  // 反馈角是图像时刻的，到达判断需外推到当前
     rf_in.rm_predict_ok = target.rm_predict_ok;
     // 云台反馈角是命令参考系（bearing + kYawFrameOffset、pitch + 安装
     // 仰角），转回世界口径（solve_slot 的 pitch_angle 口径）。

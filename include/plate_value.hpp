@@ -14,9 +14,10 @@
 //      近似，是角点投影的真实结果）；
 //   3) 统一预测时刻（弹道解的命中时刻）比较全部可见且可命中板的面积，
 //      取最大者；
-//   4) 滞回：锁定板仍可命中时保持；候选板面积需连续 kAreaConfirmFrames
-//      帧高出锁定板 kAreaSwitchMargin 才切换（防面积微小波动反复换板）；
-//      锁定板不可命中（不可见/背面/入射角超限）时立即切到面积最大者。
+//   4) 滞回：锁定板仍可命中时保持；候选板需连续确认才切换（防面积
+//      微小波动反复换板）；锁定板不可命中（不可见/背面/入射角超限）时
+//      立即切到面积最大者。普通面积优势切换路径已删除，只保留
+//      ρ < kAreaForceRatio 强制换板。
 // 物理板身份 = 槽位；切换只改目标槽位，不触碰整车状态与安装几何。
 // 选板、弹道解算、云台瞄准、画面预测框由 rotating_fire 统一为同一块板、
 // 同一命中时刻。
@@ -40,16 +41,18 @@ constexpr double kAreaSwitchMargin = 0.15;  // 相对面积优势：候选面积
                                             // 入射角滞回口径）
 constexpr int kAreaConfirmFrames = 3;       // 候选连续更优帧数（防单帧噪声横跳）
 // 强制换板阈值：ρ = 锁定板投影面积 / 最大候选板投影面积 < kAreaForceRatio
-// 时直接启动换板（不等普通面积优势确认）。候选集 {0.8, 0.7, 0.6} 由
-// ρ(t) 离线扫描给出（统一矩形板 ω=2：ρ 在锁定板入射角 ~47° 跌破 1、
-// 50°=0.815、55°=0.660、60°=0）；0.7 ≈ 入射角 53°，位于"锁定板已明显
-// 落后但仍在可攻击窗口"的中段。现有仿真日志无逐帧面积，无法做每阈值
-// DPS 对比——0.7 为中间候选默认值，**非实测最优**；待带逐帧 ρ 日志的
-// 多轮仿真（每阈值 ≥2 轮）标定。
+// 时直接启动换板（普通面积优势路径已删除，这是唯一主动换板路径）。候选集
+// {0.8, 0.7, 0.6} 由 ρ(t) 离线扫描给出（统一矩形板 ω=2：ρ 在锁定板入射角
+// ~47° 跌破 1、50°=0.815、55°=0.660、60°=0）；0.7 ≈ 入射角 53°，位于
+// "锁定板已明显落后但仍在可攻击窗口"的中段。现有仿真日志无逐帧面积，
+// 无法做每阈值 DPS 对比——0.7 为中间候选默认值，**非实测最优**；待带
+// 逐帧 ρ 日志的多轮仿真（每阈值 ≥2 轮）标定。
 constexpr double kAreaForceRatio = 0.7;
-constexpr int kAreaSwitchDwellFrames = 6;   // 换板短防抖（≈0.2 s @30 Hz）：强制与普通
-                                            // 两条切换路径共用（换板期间身份锁定，
-                                            // 防阈值附近反复切换；安全路径不受限）
+// 攻击价值明显流失阈值：ρ 低于它时锁定板已明显失去攻击价值，强制换板
+// 不被换板短防抖阻止（防抖只约束 ρ 尚不深的临界区，防阈值附近反复切换）。
+constexpr double kAreaForceLostRatio = 0.5;
+constexpr int kAreaSwitchDwellFrames = 6;   // 换板短防抖（≈0.2 s @30 Hz）：强制换板
+                                            // 的临界区防抖（ρ 深时不受限；安全路径不受限）
 
 // 4 角点在"从观察者（枪口）看过去"的视平面上的真实投影面积：把角点
 // 投影到 ⊥(板心−观察者) 的平面（正交投影，平面内平移不改变面积），
@@ -109,11 +112,9 @@ class AreaSelector {
   // 入射角门 ≤60°）→ 投影面积；面积最大的可攻击板为候选。切换规则：
   //   1) 锁定板不可攻击：立即切到候选（安全路径）；
   //   2) 强制换板：ρ = 锁定板面积 / 最大候选面积 < kAreaForceRatio 时
-  //      直接启动换板（不等普通面积优势确认），受短防抖
-  //      kAreaSwitchDwellFrames 约束（换板期间身份锁定，防阈值附近
-  //      反复切换）；
-  //   3) 普通路径：候选面积高出锁定板 kAreaSwitchMargin 连续
-  //      kAreaConfirmFrames 帧才切换。
+  //      走候选连续确认链（普通面积优势路径已删除）。换板短防抖只约束
+  //      ρ 尚不深的临界区（ρ ≥ kAreaForceLostRatio），锁定板攻击价值
+  //      已明显流失时不阻止强制换板。
   // 返回本帧目标槽位；out_locked_area 输出锁定板面积。
   int update(const hit_solver::Input& hs, double lead,
              const Eigen::Vector3d& muzzle, double* out_locked_area) {
@@ -178,23 +179,15 @@ class AreaSelector {
       if (out_locked_area) *out_locked_area = locked_area_;
       return slot_;
     }
-    // ---- 强制换板：ρ = 锁定板面积 / 最大候选面积 < kAreaForceRatio
-    //      时直接启动换板（不等普通面积优势确认）。强制与普通两条路径
-    //      都受短防抖 kAreaSwitchDwellFrames 约束（换板期间身份锁定，
-    //      防阈值附近反复切换）；锁定板不可攻击的安全路径不受限。----
-    if (rho_ < kAreaForceRatio &&
-        frames_since_switch_ >= kAreaSwitchDwellFrames) {
-      slot_ = best_slot;
-      ++switch_count_;
-      candidate_ = -1;
-      confirm_ = 0;
-      frames_since_switch_ = 0;
-      if (out_locked_area) *out_locked_area = locked_area_;
-      return slot_;
-    }
-    // 普通路径（滞回）：候选面积需明显更大（相对优势）且连续确认，防
-    // 面积微小波动反复换板。
-    if (best_area > locked_area_ * (1.0 + kAreaSwitchMargin)) {
+    // 强制换板（ρ < kAreaForceRatio）：锁定板投影面积明显落后于最大候选
+    // 时走候选连续确认链（普通 kAreaSwitchMargin 面积优势路径已删除）。
+    // ρ 触发只代表锁定板已明显变窄，仍需同一候选连续出现，避免临界帧
+    // 的最大面积候选抖动直接改变物理板身份。换板短防抖只约束 ρ 尚不深
+    // 的临界区（ρ ≥ kAreaForceLostRatio 时防抖生效）；锁定板攻击价值已
+    // 明显流失（ρ < kAreaForceLostRatio）时不阻止强制换板。
+    const bool force_switch = rho_ < kAreaForceRatio;
+    const bool clearly_lost = rho_ < kAreaForceLostRatio;
+    if (force_switch) {
       if (candidate_ == best_slot) {
         ++confirm_;
       } else {
@@ -206,7 +199,7 @@ class AreaSelector {
       confirm_ = 0;
     }
     if (candidate_ == best_slot && confirm_ >= kAreaConfirmFrames &&
-        frames_since_switch_ >= kAreaSwitchDwellFrames) {
+        (clearly_lost || frames_since_switch_ >= kAreaSwitchDwellFrames)) {
       slot_ = best_slot;
       ++switch_count_;
       candidate_ = -1;
