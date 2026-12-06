@@ -18,9 +18,9 @@
 //   4. 按真实射击冷却周期（kFireInterval=10 Hz）持续发射；仅在弹道不可行、
 //      目标身份失效、云台未到位（含残余角速度）或预测确实不可信时停火。
 //   5. 旋转专属命中条件：相位预测误差（σ_θ/σ_ω → aim_sigma）、预测时间
-//      误差（统一 t_fire/t_hit 口径）、云台残余角速度门（EMA 估计，进入/
-//      保持双阈值）、弹道交点误差（eval_plate 全几何检查）。不靠放宽门控
-//      换取发射数。
+//      误差（统一 t_fire/t_hit 口径）、云台残余角速度门（相邻帧反馈差分
+//      + 连续有效低速反馈确认到位，进入/保持双阈值；差分无效禁止放行）、
+//      弹道交点误差（eval_plate 全几何检查）。不靠放宽门控换取发射数。
 //   6. 云台命令 = 命中时刻瞄准角（无固定提前角/前馈）：以实际命中时刻
 //      为统一预测时刻，综合云台当前角度、云台到达模型（匀速限速
 //      2.5 rad/s，仿真实际响应）、发射调度延迟与弹丸飞行时间做到达
@@ -51,10 +51,11 @@ constexpr double kFireGimbalPitchTol = 0.06;     // rad
 constexpr double kFireKeepRatio = 1.5;           // 保持滞回系数（对准/σ/残余速率）
 constexpr double kMaxFireAimSigma = 0.05;        // m，命中点预测不确定度门
 constexpr double kMaxGimbalResidualRate = 0.8;   // rad/s，云台残余角速度进入门
-constexpr int kGimbalSettleFrames = 3;           // 连续低速率帧数（判定云台已静止，
-                                                 // 避免 EMA 长尾阻滞发射）
+constexpr int kGimbalSettleFrames = 2;           // 到位确认：连续"有效且低速"反馈差分
+                                                 // 帧数（单帧低速不放行；比固定三帧
+                                                 // 少等一帧；无效差分帧清零确认）
 constexpr double kFireInterval = 0.10;           // s，真实射击冷却周期（10 Hz）
-constexpr int kFireStableFrames = 3;             // 连续有效帧门
+constexpr int kFireStableFrames = 3;             // 连续有效帧门（帧中断保护保留）
 // ---- 云台到达模型（与仿真实现一致：命令目标角以最大角速度沿最短弧
 //      匀速逼近，无惯性与滞后常数——不是固定提前角/前馈）----
 constexpr double kGimbalSlewRate = 2.5;          // rad/s，仿真 vehicle.gimbal_rotation_speed
@@ -157,6 +158,7 @@ class Controller {
     rate_pitch_ = 0.0;
     raw_rate_ = 0.0;
     settled_ = 0;
+    rate_valid_ = false;
     has_prev_gimbal_ = false;
     has_prev_cmd_ = false;
     prev_cmd_yaw_ = 0.0;
@@ -170,27 +172,52 @@ class Controller {
   Output update(const Input& in) {
     Output out;
     time_ += std::max(in.dt, 0.0);
-    // 连续有效帧（帧间隔中断 → 停火，与 lesson05 同语义）。
-    const bool continuous = in.dt > 0.0 && in.dt < 0.2;
+    // 连续有效帧（帧间隔中断 → 停火，与 lesson05 同语义）。中断上界
+    // 0.5 s 对齐图像年龄门：0.2 s 会把低帧率下 llvmpipe 采集的正常节拍
+    // 波动（实测 19 fps 下帧间隔波动到 0.45 s、目标仍持续有效）误判为
+    // 中断，每次误判都重新经历三帧等待（E034 before 旋转日志：150 次
+    // UNSTABLE 共 27.1 s）。
+    const bool continuous = in.dt > 0.0 && in.dt < 0.5;
     stable_ = continuous ? stable_ + 1 : 0;
-    // 云台残余角速度估计（反馈差分 + EMA，低增益抑制差分噪声——真实
-    // 转场瞬态持续 0.2 s 以上仍能被捕获）。连续 kGimbalSettleFrames 帧
-    // 实测低速率时判定云台已静止，以实测为准（EMA 长尾不再阻滞发射）。
-    if (has_prev_gimbal_ && in.dt > 1e-6) {
+    // 云台残余角速度：相邻两帧反馈角差分（反馈角与图像时刻对齐，差分
+    // 角跨本帧间隔，故除以 in.dt）。差分必须"可信"才参与开火判定：
+    // 上一帧反馈存在、本帧反馈为有限值、dt∈(1e-6,0.2)。无效（首帧/
+    // dt 异常/反馈缺失或非有限值）→ rate_valid_=false 且确认计数清零
+    // ——不得把无效差分当成零角速度放行。rate_yaw_/rate_pitch_ EMA 保留
+    // 作诊断，不参与开火门（长尾不能阻止已确认到位的云台开火）。
+    const bool feedback_finite =
+        std::isfinite(in.gimbal_bearing_rad) &&
+        std::isfinite(in.gimbal_pitch_rad);
+    if (has_prev_gimbal_ && feedback_finite && in.dt > 1e-6 && in.dt < 0.2) {
       const double ry =
           std::abs(plate_value::wrap_pi(in.gimbal_bearing_rad - prev_yaw_)) /
           in.dt;
       const double rp = std::abs(in.gimbal_pitch_rad - prev_pitch_) / in.dt;
-      rate_yaw_ = rate_yaw_ * 0.85 + ry * 0.15;
+      rate_yaw_ = rate_yaw_ * 0.85 + ry * 0.15;  // 诊断 EMA
       rate_pitch_ = rate_pitch_ * 0.85 + rp * 0.15;
       raw_rate_ = std::max(ry, rp);
-      settled_ = (raw_rate_ <= kMaxGimbalResidualRate) ? settled_ + 1 : 0;
+      rate_valid_ = true;
+      // 到位确认：连续 kGimbalSettleFrames 帧"有效且低速"的差分才算云台
+      // 已静止。保持（was_firing_）期间按保持容差计，单帧略超进入门
+      // 不打断确认；超容差或无效帧清零。
+      const double settle_tol =
+          was_firing_ ? kMaxGimbalResidualRate * kFireKeepRatio
+                      : kMaxGimbalResidualRate;
+      settled_ = (raw_rate_ <= settle_tol)
+                     ? std::min(settled_ + 1, kGimbalSettleFrames)
+                     : 0;
     } else {
+      rate_valid_ = false;
       settled_ = 0;
     }
-    prev_yaw_ = in.gimbal_bearing_rad;
-    prev_pitch_ = in.gimbal_pitch_rad;
-    has_prev_gimbal_ = true;
+    if (feedback_finite) {
+      prev_yaw_ = in.gimbal_bearing_rad;
+      prev_pitch_ = in.gimbal_pitch_rad;
+      has_prev_gimbal_ = true;
+    } else {
+      // 反馈缺失/非有限值：断开差分链，下一帧重新起对。
+      has_prev_gimbal_ = false;
+    }
 
     // 云台反馈角预测到当前时刻：反馈角是图像时刻的，图像年龄期间云台
     // 仍在按上一帧命令限速转动——沿上一帧命令方向按 kGimbalSlewRate
@@ -432,9 +459,9 @@ class Controller {
         keep ? kMaxFireAimSigma * kFireKeepRatio : kMaxFireAimSigma;
     const double rate_tol = keep ? kMaxGimbalResidualRate * kFireKeepRatio
                                  : kMaxGimbalResidualRate;
-    const double max_rate = (settled_ >= kGimbalSettleFrames)
-                                ? raw_rate_
-                                : std::max(rate_yaw_, rate_pitch_);
+    // 开火速率门：差分无效 → 残余角速度未知，禁止放行；确认计数不足
+    // （单帧低速不算到位）→ 继续等连续有效低速反馈；有效差分超门 →
+    // 云台仍在运动。已确认到位后只看本帧有效差分，EMA 长尾不参与。
 
     bool shoot = false;
     if (stable_ < kFireStableFrames) {
@@ -446,7 +473,8 @@ class Controller {
     } else if (yaw_err > yaw_tol || pitch_err > pitch_tol) {
       phase_ = FirePhase::AIMING;
       out.stop_reason = StopReason::GIMBAL;
-    } else if (max_rate > rate_tol) {
+    } else if (!rate_valid_ || settled_ < kGimbalSettleFrames ||
+               raw_rate_ > rate_tol) {
       phase_ = FirePhase::READY;
       out.stop_reason = StopReason::GIMBAL;
     } else if (out.solve.aim_sigma > sigma_tol) {
@@ -477,11 +505,12 @@ class Controller {
   int stable_ = 0;
   double time_ = 0.0;        // 累计时间（射击周期计时）
   double last_shot_t_ = -1e9;
-  // 云台残余角速度（EMA + 静止判定）。
+  // 云台残余角速度（反馈差分 + EMA 诊断 + 连续有效低速确认）。
   double rate_yaw_ = 0.0;
   double rate_pitch_ = 0.0;
   double raw_rate_ = 0.0;
   int settled_ = 0;
+  bool rate_valid_ = false;   // 本帧反馈差分是否可信（首帧/dt 异常/缺失=否）
   bool has_prev_gimbal_ = false;
   double prev_yaw_ = 0.0;
   double prev_pitch_ = 0.0;

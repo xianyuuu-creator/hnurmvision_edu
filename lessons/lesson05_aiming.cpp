@@ -44,7 +44,9 @@ constexpr double kMaxRange = 15.0;       // m
 constexpr double kMaxPitch = 0.785;      // rad，云台 ±45°
 constexpr double kMaxTrackSpeed = 1.2;   // m/s，训练场景目标速度上限，防跟踪尖峰
 constexpr double kMaxTrackAccel = 3.0;   // m/s^2，加速度异常时认为跟踪不可信
-constexpr int kFireStableFrames = 3;     // 连续有效帧后才允许开火
+constexpr int kFireStableFrames = 3;     // 连续有效帧后才允许开火（三帧初始
+                                         // 稳定保护保留；中断判定上界 0.5 s
+                                         // 对齐图像年龄门，防帧率波动误重置）
 
 // 静止目标命令死区：抑制 PnP 噪声造成的 0.0x 度抖动，目标静止时保持
 // 上一帧命令。
@@ -226,6 +228,12 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   static bool has_last_command = false;
   static double last_yaw = 0.0;
   static double last_pitch = 0.0;
+  // 首次开火延迟诊断（一次性打印）：首个 control=true 帧（开火条件首次
+  // 满足）→ 首个 shoot=true 帧的墙钟时间；减去三帧初始稳定保护即"开火
+  // 条件满足后到实际发射的额外等待"。
+  static bool first_control_seen = false;
+  static TimePoint first_control_tp{};
+  static bool first_shot_reported = false;
   // 软失败：当帧不给指令但不打断 stable_frames——门控失败多为单帧尖峰，
   // 下一帧即恢复；重置计数会让每个尖峰再禁射 3 帧。fail(why) 带原因
   // 标签：原因变化时打一行 [fail]，定位 control=false 的来源（选板无关
@@ -250,15 +258,27 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   }
 
   const TimePoint now = Clock::now();
-  const double age = std::chrono::duration<double>(now - timestamp).count();
-  if (!(age >= 0.0) || age > 0.5) return fail("image age out of range");
-
+  // dt 必须按"每次调用"计时（年龄门拒绝帧也推进 last_call）：llvmpipe
+  // CPU 抢占时图像排队，age>0.5 的拒绝帧成串出现，但目标仍持续有效。
+  // 若 last_call 只在年龄门通过后推进，突发后第一帧会把整个突发时长
+  // 计进 dt，被误判为中断 → 清零重等三帧（目标有效、条件满足的连续
+  // 帧被白白禁射）。首帧 dt=0 由下方 >0.0 判定挡住，首次锁定保护不变。
   const double dt_frame =
       last_call.time_since_epoch().count() != 0
           ? std::chrono::duration<double>(now - last_call).count()
           : 0.0;
-  const bool continuous = dt_frame > 0.0 && dt_frame < 0.2;
   last_call = now;
+
+  const double age = std::chrono::duration<double>(now - timestamp).count();
+  if (!(age >= 0.0) || age > 0.5) return fail("image age out of range");
+
+  // 连续有效帧判定：dt 必须为正且不超过中断上界。上界 0.5 s 对齐图像
+  // 年龄门（age>0.5 本帧已拒）：0.2 s 会把低帧率下 llvmpipe 采集的正常
+  // 节拍波动（实测 19 fps 下帧间隔波动到 0.45 s、目标仍持续有效）误判
+  // 为中断，每次误判都重新经历三帧等待（E034 before 旋转日志：150 次
+  // UNSTABLE 共 27.1 s）。真实中断（长时间无帧调用）仍清零重计，三帧
+  // 初始稳定保护不变。
+  const bool continuous = dt_frame > 0.0 && dt_frame < 0.5;
   if (!continuous) {
     stable_frames = 0;
     has_last_command = false;
@@ -513,6 +533,10 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   }
 
   command.control = true;
+  if (!first_control_seen) {
+    first_control_seen = true;
+    first_control_tp = now;
+  }
   const bool stable = (++stable_frames >= kFireStableFrames);
   // 开火输出：旋转靶由 rotating_fire 模块给出（其内部状态机含进入/保持
   // 双阈值滞回、残余角速度门与真实射击冷却周期）；静止/平移保持原有
@@ -553,6 +577,13 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     fire_reason = FireOffReason::UNSTABLE;
   }
   command.shoot = shoot;
+  if (!first_shot_reported && shoot) {
+    first_shot_reported = true;
+    const double first_fire_delay =
+        std::chrono::duration<double>(now - first_control_tp).count();
+    std::cout << "[firestat] first_shot delay=" << first_fire_delay
+              << "s rm=" << (rm_engaged ? 1 : 0) << "\n";
+  }
   log_fire_reason(fire_reason);
 
   // 旋转靶开火诊断：把本发的预测命中点/命中时刻/板身份随命令带出，
