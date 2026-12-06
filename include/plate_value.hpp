@@ -16,8 +16,10 @@
 //      取最大者；
 //   4) 滞回：锁定板仍可命中时保持；候选板需连续确认才切换（防面积
 //      微小波动反复换板）；锁定板不可命中（不可见/背面/入射角超限）时
-//      立即切到面积最大者。普通面积优势切换路径已删除，只保留
-//      ρ < kAreaForceRatio 强制换板。
+//      连续 kAreaSafetyConfirmFrames 帧确认后切到"窗口余量足够"的
+//      面积最大者（候选需在命中时刻可攻击且入射角 ≤ 60°−17° 余量，
+//      防切进即将转出攻击窗口的板）。普通面积优势切换路径已删除，
+//      只保留 ρ < kAreaForceRatio 强制换板。
 // 物理板身份 = 槽位；切换只改目标槽位，不触碰整车状态与安装几何。
 // 选板、弹道解算、云台瞄准、画面预测框由 rotating_fire 统一为同一块板、
 // 同一命中时刻。
@@ -36,10 +38,20 @@ namespace plate_value {
 inline double wrap_pi(double a) { return std::remainder(a, 2.0 * kPi); }
 
 // ---- 面积选板参数 ----
-constexpr double kAreaSwitchMargin = 0.15;  // 相对面积优势：候选面积需高出锁定板
-                                            // 15% 才算"明显更优"（≈ 旧 0.10 rad
-                                            // 入射角滞回口径）
 constexpr int kAreaConfirmFrames = 3;       // 候选连续更优帧数（防单帧噪声横跳）
+// 安全路径确认帧数：锁定板需连续这么多帧不可攻击才切换。eval_plate 的
+// 入射角门在 60° 窗口边缘与可见性判定有单帧抖动——旧"立即切换"语义
+// 会把边缘抖动变成换板-换回链（实测旋转日志 2→1→2→1 连续三切换、
+// 180s 490 次 GIMBAL 停火）。确认期间锁定板本就打不到（开火已按
+// BALLISTIC 停），等待不损失任何射击窗口。
+constexpr int kAreaSafetyConfirmFrames = 2;
+// 候选板窗口余量：候选需在命中时刻可攻击且入射角 ≤ kMaxImpactAngle −
+// margin 才进入候选集。依据：切换后实际发射时刻 = 新板到达约束重解的
+// 命中时刻，比本次评估时刻晚 稳态确认（≈2 帧 @30Hz ≈0.07s）+ 到达顺延
+// （典型 0.05–0.15s）≈ 0.12–0.22s；× 训练转速 ω≈2 rad/s ≈ 14–25°。
+// 取 17° 保守下限（margin 过大反而制造无候选空窗）。没有余量的板在
+// 顺延后的实际命中时刻已经转出攻击窗口——切换进去就是错过射击窗口。
+constexpr double kSwitchTargetMargin = 0.30;  // rad ≈ 17°
 // 强制换板阈值：ρ = 锁定板投影面积 / 最大候选板投影面积 < kAreaForceRatio
 // 时直接启动换板（普通面积优势路径已删除，这是唯一主动换板路径）。候选集
 // {0.8, 0.7, 0.6} 由 ρ(t) 离线扫描给出（统一矩形板 ω=2：ρ 在锁定板入射角
@@ -94,6 +106,7 @@ class AreaSelector {
     confirm_ = 0;
     switch_count_ = 0;
     locked_area_ = 0.0;
+    unattackable_frames_ = 0;
   }
   void set_locked(int slot) {
     if (slot < 0) return;
@@ -101,6 +114,7 @@ class AreaSelector {
     candidate_ = -1;
     confirm_ = 0;
     locked_area_ = 0.0;
+    unattackable_frames_ = 0;
   }
   bool locked() const { return slot_ >= 0; }
   int slot() const { return slot_; }
@@ -128,7 +142,12 @@ class AreaSelector {
       double impact = 0.0;
       bool inter_ok = false;
       hit_solver::eval_plate(hs, lead, i, muzzle, &impact, &inter_ok);
-      if (!inter_ok || impact > hit_solver::kMaxImpactAngle) continue;
+      // 候选集 = 命中时刻可攻击 且 窗口余量足够 的板：切换后实际发射
+      // 时刻（到达约束重解）晚于本次评估时刻，没有余量的板届时已经
+      // 转出攻击窗口（切换进去即错过射击窗口）。
+      if (!inter_ok ||
+          impact > hit_solver::kMaxImpactAngle - kSwitchTargetMargin)
+        continue;
       const double area = projected_area(pose.corners, muzzle);
       if (area > best_area) {
         best_area = area;
@@ -170,17 +189,26 @@ class AreaSelector {
       return slot_;
     }
     if (!locked_attackable) {
-      // 锁定板确实不可攻击：立即切换（旧 PlateLock 语义，安全路径）。
-      slot_ = best_slot;
-      ++switch_count_;
-      candidate_ = -1;
-      confirm_ = 0;
-      frames_since_switch_ = 0;
+      // 安全路径（锁定板不可攻击）：需连续 kAreaSafetyConfirmFrames 帧
+      // 确认才切换——窗口边缘的入射角/可见性单帧抖动不再触发换板-换回
+      // 链（旧"立即切换"语义无任何滞回）。确认期间锁定板本就打不到
+      // （开火已按 BALLISTIC 停），等待不损失射击窗口。
+      if (++unattackable_frames_ >= kAreaSafetyConfirmFrames) {
+        slot_ = best_slot;
+        ++switch_count_;
+        candidate_ = -1;
+        confirm_ = 0;
+        frames_since_switch_ = 0;
+        unattackable_frames_ = 0;
+        if (out_locked_area) *out_locked_area = locked_area_;
+        return slot_;
+      }
       if (out_locked_area) *out_locked_area = locked_area_;
       return slot_;
     }
+    unattackable_frames_ = 0;
     // 强制换板（ρ < kAreaForceRatio）：锁定板投影面积明显落后于最大候选
-    // 时走候选连续确认链（普通 kAreaSwitchMargin 面积优势路径已删除）。
+    // 时走候选连续确认链（普通面积优势路径已删除）。
     // ρ 触发只代表锁定板已明显变窄，仍需同一候选连续出现，避免临界帧
     // 的最大面积候选抖动直接改变物理板身份。换板短防抖只约束 ρ 尚不深
     // 的临界区（ρ ≥ kAreaForceLostRatio 时防抖生效）；锁定板攻击价值已
@@ -222,6 +250,7 @@ class AreaSelector {
   double locked_area_ = 0.0;
   double rho_ = 1.0;
   int frames_since_switch_ = 1000;  // 上次切换以来的帧数（防抖计时）
+  int unattackable_frames_ = 0;     // 锁定板连续不可攻击帧数（安全路径确认）
 };
 
 }  // namespace plate_value
