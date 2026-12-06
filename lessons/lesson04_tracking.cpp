@@ -47,6 +47,14 @@ constexpr double kInitialAccelerationVariance = 3.0 * 3.0;  // (m/s^2)^2
 // 设备参数做强先验），不在此固定。
 constexpr int kPlateCount = 4;  // 4 块板，90° 间隔（车辆模型配置）
 
+// RM 快速退出（换靶检测）：RM 模式下有观测到达、但模型距最近一次被
+// 接受样本超过该时长（数据仍在却持续失配）即判定换靶（旋转→静止/平移），
+// 立即退出 RM 并清理 RM 状态——不等模型内部 kReanchorMismatchS=1.2 s 的
+// 重锚，那期间旧相位/ω 继续外推输出（预测框/目标位置/瞄准/开火全部沿用
+// 旧旋转轨迹）。口径对齐 rotation::kCoastEnterS（模型自身的"开始滑行"
+// 线）；无观测帧不触发（漏检/背面仍走 COASTING 恢复，E023 口径不变）。
+constexpr double kRmExitRejectS = 0.4;  // s
+
 constexpr bool kDebugPrint = true;
 
 // 诊断：CA 两帧初始化被速度上界门拒绝的累计次数。
@@ -1096,11 +1104,44 @@ std::optional<Target> lesson04_tracking(
   state.model_selector.update(state.rotation.omega(),
                               state.rotation.predict_ok(timestamp));
 
-  // CA/RM 两个独立预测分支：RM 模式才输出整车状态；CA 模式直接使用 CA
-  // 输出，旋转模型不参与、不污染 CA 路径。瞄准层的接管平滑（λ 迟滞 +
-  // 指令限速）由第五讲 takeover::Blender 承担。
+  // ---- RM 退出与目标切换的状态残留清理（旋转→静止/平移切换修复）----
+  // 残留来源（修复前行为）：
+  //   ① 换靶后 RM 仍按旧相位/ω/α 外推输出：模型内部持续失配重锚要等
+  //      kReanchorMismatchS=1.2 s，期间 valid_ 锁存为真、predict_ok 走
+  //      COASTING 上限（3 s）、ω 仍是旧值 → 选择器继续选 RM；
+  //   ② CA 卡尔曼在 RM 期间每帧无条件 kalman_update 吃旋转板观测，状态
+  //      被旋转污染；切回 CA 后旧预测位置距新目标数米，关联门拒收 →
+  //      hold 沿旧旋转速度外推 + kLostTimeout 后重置才重新初始化；
+  //   ③ 切回 CA 后 RM 相位/ω/α/窗口/板几何/车辆中心 KF 原样保留，重入
+  //      RM 可被陈旧状态驱动。
+  // 修复：
+  //   ① 快速退出：RM 模式且本帧有观测、但距最近被接受样本已超过
+  //      kRmExitRejectS（有数据却持续失配 = 换靶）→ 强制选择器回 CA，
+  //      状态清理由下方边沿处理统一完成。无观测帧不触发（E023 COASTING
+  //      恢复口径不变）。
+  //   ② RM→CA 边沿（快速退出或自然退出）：清除仅属于 RM 的预测状态
+  //      （相位/ω/α/窗口样本/板几何代际/车辆中心 KF），CA 卡尔曼一并
+  //      重置、用当前有效观测两帧重建——旧 RM 轨迹位置不得作 CA 初始
+  //      状态；预测框/目标位置/瞄准指令自本帧起统一走 CA。重入 RM 需
+  //      旋转模型从新数据重新收敛并连续 kEntryConfirmFrames 帧满足
+  //      进入条件（旧状态不可能再触发重入）。
+  if (state.model_selector.mode() == training::model_selector::Mode::RM &&
+      !observations.empty() &&
+      state.rotation.data_age_s(timestamp) > kRmExitRejectS) {
+    state.model_selector.reset();  // 强制回 CA；状态清理由下方边沿处理完成
+    std::cout << "[rm-switch] mismatch exit: observations present but no "
+                 "accept > " << kRmExitRejectS << "s\n";
+  }
   const bool rm_mode =
       state.model_selector.mode() == training::model_selector::Mode::RM;
+  if (!rm_mode && state.was_rm_mode) {
+    state.rotation.reset();     // 相位/ω/α/窗口全部失效（generation++ → 下一帧板几何随之作废）
+    g_center_tracker.reset();   // 车辆中心预测作废（RM 专属状态，CA 不读）
+    state.reset();              // CA KF/预测可视化/rm_aim 回写字段清零（不动 rotation/selector）
+    std::cout << "[rm-switch] RM -> CA: rotation/center/CA state cleared, "
+                 "CA rebuilds from current observations\n";
+  }
+  state.was_rm_mode = rm_mode;
   // RM 分支统一输出：旋转相位/角速度来自统一车辆相位模型，车心位置/
   // 速度来自独立车辆中心 KF；position 为当前最正对枪口的板，保证
   // CA↔RM 切换时目标身份连续。

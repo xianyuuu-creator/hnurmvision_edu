@@ -72,6 +72,11 @@ struct TrackingState {
   // --- 模型选择器（按整车角速度 + 迟滞选择 CA/RM 分支）---
   // 只决定输出走哪条分支，不修改任何滤波器状态。
   model_selector::Selector model_selector;
+  // 上一帧选择器是否处于 RM（RM→CA 边沿检测）：切出 RM 时 lesson04 清除
+  // 仅属于 RM 的预测状态（相位/ω/α/窗口/板几何/车辆中心 KF），并把 CA
+  // 卡尔曼重置为用当前观测重新两帧初始化（旧 RM 轨迹位置不得作 CA 初始
+  // 状态）。不随 reset() 清空（边沿语义跨 CA 重置保持）。
+  bool was_rm_mode = false;
 
   // --- 250 ms 预测可视化 ---
   // 预测时间 n（秒）。默认 0.25 s = 250 ms；可以在 main/config 里改成变量。
