@@ -626,10 +626,10 @@ double wrap_pi(double angle) { return std::remainder(angle, 2.0 * kPi); }
 // 同一套几何，消除"预测中心/回退瞄准与实际板面高度不一致"；
 // velocity/acceleration 为 0——命中时刻预测由第五讲 hit_solver 承担
 // （板面真实运动含车心平移与旋转，见 hit_solver::plate_pose）。
-std::optional<Target> vehicle_target(const rotation::Model& rm,
-                                     const plate_geom::Model& plate_model,
-                                     const CenterTracker& center_tracker,
-                                     TimePoint timestamp, bool fresh) {
+std::optional<Target> vehicle_target(
+    const rotation::Model& rm, const plate_geom::Model& plate_model,
+    const CenterTracker& center_tracker, TimePoint timestamp, bool fresh,
+    const std::vector<std::pair<const Observation*, int>>& accepted_plates) {
   if (!rm.predict_ok(timestamp)) return std::nullopt;
   Target target;
   target.has_vehicle = true;
@@ -663,6 +663,45 @@ std::optional<Target> vehicle_target(const rotation::Model& rm,
   // 每块物理板的安装几何（车体坐标系角点，随板身份持久；预测框/
   // hit_solver/弹道命中判定共用）。
   plate_model.export_set(target.plate_geom, target.plate_count);
+
+  // 本轮修复（相位预测→装甲板四角点的刚体变换）：有本帧观测的板，用
+  // 当前观测四角点反解车体坐标 p_v = R(θ_now)ᵀ·(P_now − C)（与
+  // plate_geom::update 同一公式、同一 u/t 轴定义，坐标系/旋转方向与
+  // 相位模型同源，无符号风险），覆盖安装几何导出值。下游 hit_solver::
+  // plate_pose / plate_geom::corners_world 的前向变换给出
+  //   P_pred(lead) = C(lead) + R(θ(lead))·p_v
+  //                = C(lead) + Rz(θ(lead)−θ_now)·(P_now − C)
+  // 即任务公式 P_pred[k] = C + Rz(Δθ)·(P_now[k] − C)，Δθ = ω·lead +
+  // ½α·lead² 为相位模型预测的相位变化量，C(lead) 沿用现有中心预测
+  // （纯旋转目标 = 固定旋转中心）。四角点共用同一个刚体变换：
+  // 保留原始安装倾斜、板心相对车心偏移、宽高与角点空间关系（z 不随
+  // Rz 改变，相邻板高度差保留）；不再出现"只更新板心 + 固定朝向
+  // 矩形"（安装几何未收敛时的默认矩形先验/首存矩形约束）。预测四角
+  // 经现有 corners_world → eval_plate/投影流程，画面预测框、弹道与
+  // 命中判断共用同一套角点。无本帧观测的板沿用 plate_model 导出值
+  // （估计几何或默认先验）。
+  const double theta_now = target.yaw;  // = rm.theta_at(timestamp)
+  const Eigen::Vector3d u_now(std::cos(theta_now), std::sin(theta_now), 0.0);
+  const Eigen::Vector3d t_now(-std::sin(theta_now), std::cos(theta_now), 0.0);
+  const Eigen::Vector3d center_now = target.center;
+  std::array<const Observation*, 8> obs_by_slot{};
+  for (const auto& [obs, slot] : accepted_plates) {
+    if (slot < 0 || slot >= 8) continue;
+    if (obs_by_slot[slot] == nullptr ||
+        obs->reprojection_error < obs_by_slot[slot]->reprojection_error) {
+      obs_by_slot[slot] = obs;
+    }
+  }
+  for (int s = 0; s < target.plate_count && s < 8; ++s) {
+    const Observation* obs = obs_by_slot[s];
+    if (obs == nullptr) continue;
+    target.plate_geom.has[s] = true;
+    for (int k = 0; k < 4; ++k) {
+      const Eigen::Vector3d rel = obs->corners_world[k] - center_now;
+      target.plate_geom.corners[s][k] =
+          Eigen::Vector3d(rel.dot(u_now), rel.dot(t_now), rel.z());
+    }
+  }
 
   // position = 最正对板的真实板心（整车安装几何链，lead=0 即当前时刻；
   // 与 hit_solver::plate_pose 完全同源，含安装高度/偏航偏移）。
@@ -1147,7 +1186,7 @@ std::optional<Target> lesson04_tracking(
   // CA↔RM 切换时目标身份连续。
   const auto rm_target = [&](bool fresh) -> std::optional<Target> {
     return vehicle_target(state.rotation, state.plate_geom, g_center_tracker,
-                          timestamp, fresh);
+                          timestamp, fresh, accepted_plates);
   };
   if (observations.empty()) {
     mark_missed(state, timestamp);
