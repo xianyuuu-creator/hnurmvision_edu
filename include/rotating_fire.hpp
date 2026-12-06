@@ -11,12 +11,17 @@
 //      选面积最大者，带切换滞回。选板、目标预测、弹道解算、云台控制与
 //      开火输出始终使用同一物理板身份（slot，经 solve_slot(slot, delay)
 //      一条链给出瞄准点/俯仰/飞行时间/可行性/不确定度）。
-//   3. 独立开火状态机：AIMING（瞄准）/ READY（待发）/ FIRING（持续射击）/
-//      TRACKING（追踪，射击冷却周期内）。进入/保持双阈值滞回，短暂预测
-//      波动不引起状态反复跳变。换板即换目标板：云台沿 2.5 rad/s 限速
-//      转向新命中点期间由对准门/残余角速度门自然停火，无计划内停火状态。
-//   4. 按真实射击冷却周期（kFireInterval=10 Hz）持续发射；仅在弹道不可行、
-//      目标身份失效、云台未到位（含残余角速度）或预测确实不可信时停火。
+//   3. 独立开火状态机：AIMING（瞄准）/ READY（待发）/ FIRING（持续射击）。
+//      （TRACKING 为历史冷却等待态的枚举保留值，不再使用。）进入/保持
+//      双阈值滞回，短暂预测波动不引起状态反复跳变。换板即换目标板：
+//      云台沿 2.5 rad/s 限速转向新命中点期间由对准门/残余角速度门自然
+//      停火，无计划内停火状态。
+//   4. 全部开火条件满足时**每帧持续输出 shoot=true**（FIRE 保持电平），
+//      发射节奏由下游仿真器限速（10 Hz 限速器 + 弹丸冷却）统一约束——
+//      控制器内部不再按 kFireInterval 自设射击冷却周期（内部 10 Hz 门
+//      与仿真器 10 Hz 限速器不同源，拍频互相咬合会压掉有效发射窗口）。
+//      仅在弹道不可行、目标身份失效、云台未到位（含残余角速度）或预测
+//      确实不可信时停火。
 //   5. 旋转专属命中条件：相位预测误差（σ_θ/σ_ω → aim_sigma）、预测时间
 //      误差（统一 t_fire/t_hit 口径）、云台残余角速度门（相邻帧反馈差分
 //      + 连续有效低速反馈确认到位，进入/保持双阈值；差分无效禁止放行）、
@@ -54,7 +59,6 @@ constexpr double kMaxGimbalResidualRate = 0.8;   // rad/s，云台残余角速�
 constexpr int kGimbalSettleFrames = 2;           // 到位确认：连续"有效且低速"反馈差分
                                                  // 帧数（单帧低速不放行；比固定三帧
                                                  // 少等一帧；无效差分帧清零确认）
-constexpr double kFireInterval = 0.10;           // s，真实射击冷却周期（10 Hz）
 constexpr int kFireStableFrames = 3;             // 连续有效帧门（帧中断保护保留）
 // ---- 云台到达模型（与仿真实现一致：命令目标角以最大角速度沿最短弧
 //      匀速逼近，无惯性与滞后常数——不是固定提前角/前馈）----
@@ -74,8 +78,9 @@ constexpr double kFireLaunchDelay = 0.0;         // s
 enum class FirePhase {
   AIMING,     // 瞄准：云台未对准真实瞄准点（或帧中断）
   READY,      // 待发：已对准但弹道/预测/残余角速度瞬时未过
-  FIRING,     // 持续射击：全部条件满足，本帧发出开火
-  TRACKING,   // 追踪：条件满足，处于射击冷却周期内（按 10 Hz 节奏）
+  FIRING,     // 持续射击：全部条件满足，本帧输出 FIRE（保持电平，
+              // 发射节奏由下游仿真器 10 Hz 限速约束）
+  TRACKING,   // 历史冷却等待态（不再使用；保留枚举值以兼容调用方 switch）
 };
 
 enum class StopReason {
@@ -152,8 +157,6 @@ class Controller {
     phase_ = FirePhase::AIMING;
     was_firing_ = false;
     stable_ = 0;
-    time_ = 0.0;
-    last_shot_t_ = -1e9;
     rate_yaw_ = 0.0;
     rate_pitch_ = 0.0;
     raw_rate_ = 0.0;
@@ -171,7 +174,6 @@ class Controller {
 
   Output update(const Input& in) {
     Output out;
-    time_ += std::max(in.dt, 0.0);
     // 连续有效帧（帧间隔中断 → 停火，与 lesson05 同语义）。中断上界
     // 0.5 s 对齐图像年龄门：0.2 s 会把低帧率下 llvmpipe 采集的正常节拍
     // 波动（实测 19 fps 下帧间隔波动到 0.45 s、目标仍持续有效）误判为
@@ -480,15 +482,14 @@ class Controller {
     } else if (out.solve.aim_sigma > sigma_tol) {
       phase_ = FirePhase::READY;
       out.stop_reason = StopReason::PREDICTION;
-    } else if (time_ - last_shot_t_ >= kFireInterval) {
-      // 全部条件满足且到达射击冷却周期 → 发射。
-      shoot = true;
-      last_shot_t_ = time_;
-      phase_ = FirePhase::FIRING;
-      out.stop_reason = StopReason::NONE;
     } else {
-      // 条件满足、处于冷却周期内 → 追踪（等下一发射击窗口）。
-      phase_ = FirePhase::TRACKING;
+      // 全部条件满足 → 每帧持续输出 FIRE（保持电平）。发射节奏由下游
+      // 仿真器限速（10 Hz 限速器 + 弹丸冷却）约束，控制器不再自设射击
+      // 冷却周期（内部 10 Hz 门与仿真器限速不同源，拍频会压掉有效发射
+      // 窗口）。目标失效/预测无效/云台未到位/弹道不可达仍由上方各门
+      // 立即停火。
+      shoot = true;
+      phase_ = FirePhase::FIRING;
       out.stop_reason = StopReason::NONE;
     }
     was_firing_ = shoot;
@@ -503,8 +504,6 @@ class Controller {
   FirePhase phase_ = FirePhase::AIMING;
   bool was_firing_ = false;
   int stable_ = 0;
-  double time_ = 0.0;        // 累计时间（射击周期计时）
-  double last_shot_t_ = -1e9;
   // 云台残余角速度（反馈差分 + EMA 诊断 + 连续有效低速确认）。
   double rate_yaw_ = 0.0;
   double rate_pitch_ = 0.0;
