@@ -22,6 +22,8 @@ constexpr double kRpmToRadPerS = 2.0 * kPiSelector / 60.0;
 constexpr double kLowOmega = 0.8;   // rad/s（≈7.6 rpm），低于 → CA
 constexpr double kHighOmega = 1.2;  // rad/s（≈11.5 rpm），高于 → RM（需可靠）
 constexpr int kEntryConfirmFrames = 5;  // 进入 RM 需连续满足的帧数
+constexpr int kExitConfirmFrames = 5;   // 退出 RM 需连续不满足的帧数（退出
+                                        // 持续性判断：与进入确认对称）
 
 enum class Mode { CA = 0, RM = 1 };
 
@@ -36,14 +38,26 @@ class Selector {
         // 角速度连续性确认：连续 kEntryConfirmFrames 帧才进入 RM。
         if (++entry_confirm_ >= kEntryConfirmFrames) {
           mode_ = Mode::RM;
+          exit_confirm_ = 0;
         }
       } else {
         entry_confirm_ = 0;
       }
     } else {
       if (!rm_ready || omega_rad_s <= kLowOmega) {
-        mode_ = Mode::CA;
-        entry_confirm_ = 0;
+        // 退出持续性判断：预测短暂过期（短时漏检把 TRACKING 外推打穿）
+        // /单帧 ω 估计异常不立即降级 CA——确认窗口内 rm_ready 恢复即
+        // 无缝继续，不触发重新 5 帧进入确认与 Blender λ 爬坡（对应
+        // "偶尔突然停火→一段时间后自动恢复"）。真正换目标/长期失联时
+        // 条件持续成立，仍正常退出（多等 kExitConfirmFrames 帧，无损
+        // 害：等待期输出已回退 CA/保持路径）。
+        if (++exit_confirm_ >= kExitConfirmFrames) {
+          mode_ = Mode::CA;
+          entry_confirm_ = 0;
+          exit_confirm_ = 0;
+        }
+      } else {
+        exit_confirm_ = 0;
       }
     }
     return mode_;
@@ -53,11 +67,13 @@ class Selector {
   void reset() {
     mode_ = Mode::CA;
     entry_confirm_ = 0;
+    exit_confirm_ = 0;
   }
 
  private:
   Mode mode_ = Mode::CA;
   int entry_confirm_ = 0;
+  int exit_confirm_ = 0;
 };
 
 }  // namespace model_selector

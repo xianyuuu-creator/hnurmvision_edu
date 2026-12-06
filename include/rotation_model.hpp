@@ -199,8 +199,17 @@ class Model {
     if (!(dt >= -1e-3)) return false;
     const double data_age =
         last_accept_t_s_ >= 0.0 ? dt_seconds(now, t0_) - last_accept_t_s_ : 0.0;
+    // TRACKING 期外推下限 = kCoastEnterS：hold_s_ 由不确定度推导，σ_θ
+    // 大时（初收敛/重锚恢复期）tol 触底 0.05、hold_s_ 可低至 ~0.2s——
+    // 比 COASTING 进入线（0.4s）还短。短时漏检（旋转中板朝向过渡期的
+    // 0.2–0.4s 空档）会在滑行保护生效前就把 predict_ok 打穿：rm_ready
+    // 瞬时失效 → 整车预测消失、退化为单板 CA 预测、旋转开火停止，恢复
+    // 需重新进入确认（"偶尔停火→自动恢复"）。下限与滑行线对齐后，
+    // 0.4s 内短时漏检一律由滑行口径保护；开火置信仍由 aim_sigma 门控
+    // （σ 随无观测时间增长），长期失联由 kCoastHoldMax 正常过期。
     const double bound =
-        (data_age > kCoastEnterS) ? kCoastHoldMax : hold_s_;
+        (data_age > kCoastEnterS) ? kCoastHoldMax
+                                  : std::max(hold_s_, kCoastEnterS);
     return dt <= bound;
   }
   double hold_seconds() const { return hold_s_; }
